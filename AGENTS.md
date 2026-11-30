@@ -8,15 +8,21 @@ Operator-led stages (CodeAF Teams groups chats; **it does not enforce order**). 
 
 | Stage | Role chat | Artifact | Gate before next |
 |---|---|---|---|
-| 1. Plan | **Planner** | `.scratch/extract-plan.md` | Operator OK |
-| 2. Spec | **Planner** (same chat or Spec) | `.scratch/extract-spec.md` (acceptance tests + file list) | **Reviewer** plan/spec review |
-| 3. Execute | **Implementer** | product diff only | Operator-run: `pytest -q`, `ubs -q .`, `git diff --check`, non-empty product diff; owner `leak_scan` |
+| 1. Plan | **Planner** | `.scratch/<slice>-plan.md` | Operator OK |
+| 2. Spec | **Planner** (same chat or Spec) | `.scratch/<slice>-spec.md` (acceptance tests + file list) | **Reviewer** plan/spec review |
+| 3. Execute | **Implementer** | product diff only | Operator-run: `pytest -q`, `ubs -q .` (Critical 0; exit 2 tooling OK if documented), `git diff --check`, non-empty product diff; owner `leak_scan` when touching fixtures |
 | 4. Review | **Reviewer** | approve / changes-requested | If changes: one Implementer repair + re-gate |
 | 5. Commit | **Operator** (not the agent) | local commit on trial branch | No push/merge in this trial |
 
-- Start with `PLAN.md` §8 Step 1 (`extract`) only. `ledger` is a later run.
+### Current slice: `ledger` (PLAN.md §8 Step 2)
+
+- Artifacts: `.scratch/ledger-plan.md` → `.scratch/ledger-spec.md`
+- Build on the committed extract path (`pipeline/` extract modules). Do **not** re-litigate Step 1.
+- In scope (Step 2 only): SQLite schema (Invoices, Statements, StatementLines, Payments, PaymentAllocations, Exceptions) + xlsx view generator + archive writer + transactional processing states and crash recovery.
+- Out of scope this run: statement reconciliation logic, Fred variance jobs, IMAP ingest, bank matching, pay-run Y/N import, OCR, ops/systemd, live LLM.
+- Synthetic tests only unless operator has completed redact→`leak_scan`→eye-check for any persistent fixture. Prefer in-memory/temp DB and temp archive dirs.
 - Do **not** invent a Fusion board, mission cards, or digraph mid-task.
-- **Merge agent:** not used on this first run. Operator merges the worktree when ready. Add a Merge chat later only if handoff friction shows up.
+- **Merge agent:** not used unless operator adds one for worktree handoff.
 
 Project `.codeaf/config.json` requests tool approval; it is not a filesystem sandbox. Run product chats as user `devagent` (Layer 1 / NU-2).
 

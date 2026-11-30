@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "invoice-pipeline"
 version = "0.1.0"
-dependencies = ["pdf-inspector"]
+dependencies = ["pdf-inspector", "openpyxl>=3.1"]
 
 [project.scripts]
 invoice-extract = "pipeline.extract:main"
