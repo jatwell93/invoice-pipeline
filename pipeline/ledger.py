@@ -23,7 +23,9 @@ import uuid
 
 from .archive import ArchiveError, ArchiveWriter
 from .documents import ExceptionResult, ExtractionResult
+from .fred import compare_fred
 from .money import parse_money
+from .statements import reconcile, statement_balance
 from .validation import business_key, validation_rail
 
 LOGGER = logging.getLogger(__name__)
@@ -102,6 +104,9 @@ CREATE TABLE IF NOT EXISTS Statements (
     period_start TEXT,
     period_end TEXT,
     opening_balance_cents INTEGER,
+    new_charges_cents INTEGER,
+    credits_cents INTEGER,
+    payments_cents INTEGER,
     closing_balance_cents INTEGER,
     source_identity TEXT NOT NULL,
     content_hash TEXT NOT NULL,
@@ -117,10 +122,56 @@ CREATE TABLE IF NOT EXISTS StatementLines (
     line_date TEXT,
     reference TEXT,
     description TEXT,
+    normalized_reference TEXT,
+    role TEXT NOT NULL DEFAULT 'debit' CHECK (role IN ('debit','credit','payment')),
     amount_cents INTEGER,
     source_amount_cents INTEGER,
     created_at TEXT NOT NULL,
     UNIQUE(statement_id, line_order)
+);
+CREATE TABLE IF NOT EXISTS StatementBalanceResults (
+    statement_id TEXT PRIMARY KEY REFERENCES Statements(id) ON DELETE CASCADE,
+    calculated_closing_cents INTEGER,
+    stated_closing_cents INTEGER,
+    difference_cents INTEGER,
+    balanced INTEGER,
+    reason_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS StatementReconciliations (
+    id TEXT PRIMARY KEY,
+    statement_id TEXT NOT NULL REFERENCES Statements(id) ON DELETE CASCADE,
+    statement_line_id TEXT REFERENCES StatementLines(id) ON DELETE CASCADE,
+    invoice_id TEXT REFERENCES Invoices(id) ON DELETE RESTRICT,
+    flag TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    normalized_reference TEXT,
+    statement_amount_cents INTEGER,
+    invoice_amount_cents INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(statement_id, statement_line_id, invoice_id, flag)
+);
+CREATE TABLE IF NOT EXISTS FredRuns (
+    id TEXT PRIMARY KEY,
+    run_identity TEXT NOT NULL UNIQUE,
+    report_year INTEGER NOT NULL,
+    report_month INTEGER NOT NULL,
+    report_run_date TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS FredVariances (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES FredRuns(id) ON DELETE CASCADE,
+    reason_code TEXT,
+    fred_line_ids_json TEXT NOT NULL,
+    invoice_ids_json TEXT NOT NULL,
+    supplier_id TEXT,
+    normalized_reference TEXT,
+    fred_cents INTEGER,
+    ledger_cents INTEGER,
+    created_at TEXT NOT NULL,
+    UNIQUE(run_id, fred_line_ids_json, invoice_ids_json, reason_code)
 );
 CREATE TABLE IF NOT EXISTS Payments (
     id TEXT PRIMARY KEY,
@@ -165,6 +216,8 @@ CREATE INDEX IF NOT EXISTS idx_invoice_hash ON Invoices(content_hash);
 CREATE INDEX IF NOT EXISTS idx_invoice_business_key ON Invoices(business_key);
 CREATE INDEX IF NOT EXISTS idx_statement_source ON Statements(source_identity);
 CREATE INDEX IF NOT EXISTS idx_statement_lines_statement ON StatementLines(statement_id);
+CREATE INDEX IF NOT EXISTS idx_statement_reconciliation_statement ON StatementReconciliations(statement_id);
+CREATE INDEX IF NOT EXISTS idx_fred_variance_run ON FredVariances(run_id);
 CREATE INDEX IF NOT EXISTS idx_payment_source ON Payments(source_identity);
 CREATE INDEX IF NOT EXISTS idx_allocations_payment ON PaymentAllocations(payment_id);
 CREATE INDEX IF NOT EXISTS idx_allocations_invoice ON PaymentAllocations(invoice_id);
@@ -577,32 +630,86 @@ class Ledger:
 
     def _insert_statement(self, row: sqlite3.Row, result: ExtractionResult) -> str:
         fields = result.fields
+        entity_id = fields.get("entity_id") or fields.get("entity")
+        supplier_id = fields.get("supplier_id") or fields.get("supplier")
+        period_start = _date_value(fields.get("period_start"))
+        period_end = _date_value(fields.get("period_end"))
+        if not entity_id or not supplier_id or not period_start or not period_end:
+            raise ValueError("insufficient_statement_scope")
+        lines = fields.get("lines")
+        if not isinstance(lines, (list, tuple)) or not lines:
+            raise ValueError("missing_statement_lines")
         timestamp = _now()
         statement_id = str(uuid.uuid4())
         self.connection.execute(
             """INSERT INTO Statements(
               id, document_id, entity_id, entity_name, supplier_id, supplier_name,
               statement_number, statement_date, period_start, period_end,
-              opening_balance_cents, closing_balance_cents, source_identity,
+              opening_balance_cents, new_charges_cents, credits_cents,
+              payments_cents, closing_balance_cents, source_identity,
               content_hash, archive_reference, processing_state, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'non_ledger', ?, ?)""",
-            (statement_id, row["document_id"], fields.get("entity_id") or fields.get("entity"), fields.get("entity"),
-             fields.get("supplier_id") or fields.get("supplier"), fields.get("supplier"), fields.get("statement_number"),
-             _date_value(fields.get("statement_date")), _date_value(fields.get("period_start")), _date_value(fields.get("period_end")),
-             _field_cents(fields, "opening_balance_cents", "opening_balance"), _field_cents(fields, "closing_balance_cents", "closing_balance"), row["source_identity"],
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'non_ledger', ?, ?)""",
+            (statement_id, row["document_id"], str(entity_id), fields.get("entity"),
+             str(supplier_id), fields.get("supplier"), fields.get("statement_number"),
+             _date_value(fields.get("statement_date")), period_start, period_end,
+             _field_cents(fields, "opening_balance_cents", "opening_balance"),
+             _field_cents(fields, "new_charges_cents", "new_charges"),
+             _field_cents(fields, "credits_cents", "credits"),
+             _field_cents(fields, "payments_cents", "payments"),
+             _field_cents(fields, "closing_balance_cents", "closing_balance"), row["source_identity"],
              row["content_hash"], row["archive_reference"], timestamp, timestamp),
         )
-        lines = fields.get("lines", ()) or ()
         for line_order, line in enumerate(lines):
             if not isinstance(line, dict):
                 raise ValueError("invalid_statement_line")
+            reference = line.get("reference") or line.get("invoice_number")
+            if not reference:
+                raise ValueError("missing_statement_line_reference")
+            role = str(line.get("role", "debit")).casefold()
+            if role not in {"debit", "credit", "payment"}:
+                raise ValueError("invalid_statement_line_role")
+            source_cents = _line_cents(line)
+            if source_cents is None:
+                raise ValueError("money_missing")
+            amount_cents = abs(source_cents) if role in {"credit", "payment"} else source_cents
+            normalized = business_key("x", "x", reference)[2]
             self.connection.execute(
                 """INSERT INTO StatementLines(
                    id, statement_id, line_order, line_date, reference, description,
-                   amount_cents, source_amount_cents, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   normalized_reference, role, amount_cents, source_amount_cents, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                  (str(uuid.uuid4()), statement_id, line_order, _date_value(line.get("date") or line.get("line_date")),
-                 line.get("reference"), line.get("description"), _line_cents(line), _line_cents(line), timestamp),
+                 reference, line.get("description"), normalized, role, amount_cents, source_cents, timestamp),
+            )
+        balance = statement_balance(
+            _field_cents(fields, "opening_balance_cents", "opening_balance"),
+            _field_cents(fields, "new_charges_cents", "new_charges"),
+            _field_cents(fields, "credits_cents", "credits"),
+            _field_cents(fields, "payments_cents", "payments"),
+            _field_cents(fields, "closing_balance_cents", "closing_balance"),
+        )
+        self.connection.execute(
+            """INSERT INTO StatementBalanceResults(statement_id, calculated_closing_cents,
+               stated_closing_cents, difference_cents, balanced, reason_code, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (statement_id, balance.calculated_closing_cents, balance.stated_closing_cents,
+             balance.difference_cents, None if balance.balanced is None else int(balance.balanced),
+             balance.reason_code, timestamp, timestamp),
+        )
+        line_rows = [dict(item) for item in self.connection.execute(
+            "SELECT * FROM StatementLines WHERE statement_id = ? ORDER BY line_order", (statement_id,)
+        ).fetchall()]
+        invoice_rows = [dict(item) for item in self.connection.execute(
+            "SELECT * FROM Invoices WHERE entity_id = ? AND supplier_id = ?", (str(entity_id), str(supplier_id))
+        ).fetchall()]
+        for item in reconcile(line_rows, invoice_rows, entity_id=str(entity_id), supplier_id=str(supplier_id), period_start=period_start, period_end=period_end):
+            self.connection.execute(
+                """INSERT INTO StatementReconciliations(id, statement_id, statement_line_id,
+                   invoice_id, flag, reason_code, normalized_reference, statement_amount_cents,
+                   invoice_amount_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), statement_id, item.statement_line_id, item.invoice_id,
+                 item.flag.value, item.reason_code, item.normalized_reference,
+                 item.statement_amount_cents, item.invoice_amount_cents, timestamp),
             )
         return statement_id
 
@@ -686,6 +793,46 @@ class Ledger:
 
     add_payment = create_payment
 
+    def record_fred_comparison(
+        self,
+        *,
+        run_identity: str,
+        year: int,
+        month: int,
+        report_run_date: date,
+        fred_lines: Iterable[dict[str, Any]],
+    ) -> str:
+        """Persist one idempotent Fred comparison and its audit evidence."""
+        existing = self.connection.execute(
+            "SELECT id FROM FredRuns WHERE run_identity = ?", (run_identity,)
+        ).fetchone()
+        if existing is not None:
+            return str(existing["id"])
+        invoice_rows = [dict(row) for row in self.connection.execute("SELECT * FROM Invoices").fetchall()]
+        variances = compare_fred(
+            fred_lines, invoice_rows, year=year, month=month, report_run_date=report_run_date
+        )
+        run_id = str(uuid.uuid4())
+        timestamp = _now()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO FredRuns(id, run_identity, report_year, report_month, report_run_date, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (run_id, run_identity, year, month, report_run_date.isoformat(), timestamp),
+            )
+            for variance in variances:
+                self.connection.execute(
+                    """INSERT INTO FredVariances(id, run_id, reason_code, fred_line_ids_json,
+                       invoice_ids_json, supplier_id, normalized_reference, fred_cents,
+                       ledger_cents, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), run_id, variance.reason.value if variance.reason else None,
+                     json.dumps(variance.fred_line_ids), json.dumps(variance.invoice_ids),
+                     variance.supplier_id, variance.normalized_reference, variance.fred_cents,
+                     variance.ledger_cents, timestamp),
+                )
+        return run_id
+
+    compare_fred = record_fred_comparison
+
     def allocate_payment(
         self,
         payment_id: str,
@@ -715,6 +862,10 @@ class Ledger:
             "Invoices": "SELECT * FROM Invoices ORDER BY rowid",
             "Statements": "SELECT * FROM Statements ORDER BY rowid",
             "StatementLines": "SELECT * FROM StatementLines ORDER BY rowid",
+            "StatementBalanceResults": "SELECT * FROM StatementBalanceResults ORDER BY rowid",
+            "StatementReconciliations": "SELECT * FROM StatementReconciliations ORDER BY rowid",
+            "FredRuns": "SELECT * FROM FredRuns ORDER BY rowid",
+            "FredVariances": "SELECT * FROM FredVariances ORDER BY rowid",
             "Payments": "SELECT * FROM Payments ORDER BY rowid",
             "PaymentAllocations": "SELECT * FROM PaymentAllocations ORDER BY rowid",
             "Exceptions": "SELECT * FROM Exceptions ORDER BY rowid",
