@@ -77,6 +77,11 @@ def test_invoice_direct_from_supplier_is_ledger_side_only():
     assert result[0].flag is StatementFlag.DIRECT
 
 
+def test_payment_line_is_excluded_from_invoice_reconciliation():
+    result = reconcile([_line("P1", "INV-1", 1000, "payment")], [_invoice("I1", "INV-1", 1000)], **PERIOD)
+    assert [(item.statement_line_id, item.invoice_id, item.flag) for item in result] == [(None, "I1", StatementFlag.DIRECT)]
+
+
 def test_missing_invoice_is_unmatched_positive_statement_line():
     result = reconcile([_line("L1", "INV-1", 1000)], [], **PERIOD)
     assert len(result) == 1
@@ -134,8 +139,8 @@ def test_missing_balance_component_is_not_zero():
 
 
 def test_statement_logs_exclude_document_content(tmp_path, caplog):
-    secret = "SYNTHETIC-CONTENT-MUST-NOT-LOG"
+    canary_payload = "SYNTHETIC-CONTENT-MUST-NOT-LOG"
     ledger = Ledger(":memory:", tmp_path)
     with caplog.at_level(logging.DEBUG):
-        ledger.process(_statement(lines=[{"reference": "INV-1", "amount": Decimal("15.00"), "role": "debit"}]), secret.encode(), source_identity="safe-source-id")
-    assert secret not in caplog.text
+        ledger.process(_statement(lines=[{"reference": "INV-1", "amount": Decimal("15.00"), "role": "debit"}]), canary_payload.encode(), source_identity="safe-source-id")
+    assert canary_payload not in caplog.text

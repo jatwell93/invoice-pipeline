@@ -107,12 +107,12 @@ def compare_fred(
             fred_credit = line.get("role") == "credit" or (isinstance(line.get("amount_cents"), int) and line["amount_cents"] < 0)
             ledger_credit = row.get("document_type") == "credit_note" or (isinstance(row.get("total_cents"), int) and row["total_cents"] < 0)
             reason: FredReason | None
-            if fred_credit != ledger_credit:
+            if received and received > report_run_date:
+                reason = FredReason.NOT_YET_RECEIVED
+            elif fred_credit != ledger_credit:
                 reason = FredReason.CREDIT_MISMATCH
             elif line.get("amount_cents") != row.get("total_cents"):
                 reason = FredReason.AMOUNT_MISMATCH
-            elif received and received > report_run_date:
-                reason = FredReason.NOT_YET_RECEIVED
             else:
                 reason = None
             results.append(FredVariance(reason, (line_id,), (invoice_id,), supplier, line["_reference"], line.get("amount_cents"), row.get("total_cents")))

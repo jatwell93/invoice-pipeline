@@ -52,6 +52,11 @@ def test_late_received_in_month_invoice_is_not_yet_received():
     assert _reason_for_fred(results, "f") is FredReason.NOT_YET_RECEIVED
 
 
+def test_late_received_precedes_amount_mismatch():
+    results = _compare([_fred("f", "INV", 100)], [_invoice("i", "INV", 200, received_date="2026-01-26")])
+    assert _reason_for_fred(results, "f") is FredReason.NOT_YET_RECEIVED
+
+
 def test_invalid_invoice_date_is_unresolved():
     results = _compare([], [_invoice("i", "INV", 100, invoice_date="invalid", due_date="2026-01-15")])
     assert len(results) == 1
@@ -145,8 +150,8 @@ def test_fred_replay_is_idempotent(tmp_path):
 
 
 def test_fred_logs_exclude_document_content(tmp_path, caplog):
-    secret = "SYNTHETIC-FRED-CONTENT-MUST-NOT-LOG"
+    canary_payload = "SYNTHETIC-FRED-CONTENT-MUST-NOT-LOG"
     ledger = Ledger(":memory:", tmp_path)
     with caplog.at_level(logging.DEBUG):
-        ledger.record_fred_comparison(run_identity="safe-run-id", year=2026, month=1, report_run_date=RUN_DATE, fred_lines=[_fred("safe-line-id", secret, 0)])
-    assert secret not in caplog.text
+        ledger.record_fred_comparison(run_identity="safe-run-id", year=2026, month=1, report_run_date=RUN_DATE, fred_lines=[_fred("safe-line-id", canary_payload, 0)])
+    assert canary_payload not in caplog.text

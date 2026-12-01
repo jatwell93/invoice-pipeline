@@ -95,7 +95,8 @@ def reconcile(
         role = line.get("role", "debit")
         comparable = -amount if role == "credit" and isinstance(amount, int) and amount < 0 else amount
         line["_comparable"] = comparable
-        line_groups.setdefault((line["_reference"], comparable), []).append(line)
+        if role != "payment":
+            line_groups.setdefault((line["_reference"], comparable), []).append(line)
     for row in scoped:
         invoice_groups.setdefault((row["_reference"], row.get("total_cents")), []).append(row)
 
@@ -105,6 +106,8 @@ def reconcile(
         reference = line["_reference"]
         amount = line["_comparable"]
         role = line.get("role", "debit")
+        if role == "payment":
+            continue
         line_id = str(line.get("id"))
         exact = invoice_groups.get((reference, amount), [])
         duplicate = len(line_groups.get((reference, amount), [])) > 1 or len(exact) > 1
