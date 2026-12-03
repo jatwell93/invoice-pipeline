@@ -16,3 +16,9 @@ include = ["pipeline*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.ruff.lint]
+ignore = ["BLE001", "TRY004", "S110", "EXE002", "PLW1510"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/**" = ["BLE001", "S110", "PLW1510"]
