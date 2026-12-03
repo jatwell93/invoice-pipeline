@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from decimal import Decimal
-import logging
 
 from pipeline.documents import ExtractionResult
 from pipeline.fred import FredReason, compare_fred, strip_trailing_split_suffix
 from pipeline.ledger import Ledger
-
 
 RUN_DATE = date(2026, 1, 25)
 
