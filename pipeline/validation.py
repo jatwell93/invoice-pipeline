@@ -1,8 +1,8 @@
 """Validation rails for typed extraction values."""
 
+import re
 from datetime import date
 from decimal import Decimal
-import re
 from typing import Any
 
 from .documents import ValidationResult, Verdict

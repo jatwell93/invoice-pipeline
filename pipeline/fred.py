@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from calendar import monthrange
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
-import re
-from typing import Any, Iterable
+from typing import Any
 
 from .statements import normalize_reference
 

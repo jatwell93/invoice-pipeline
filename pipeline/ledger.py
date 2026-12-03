@@ -8,25 +8,26 @@ validated and converted, and is never converted through ``float``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
-from decimal import Decimal
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import sqlite3
 import tempfile
-from typing import Any, Iterable
 import uuid
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
 
 from .archive import ArchiveError, ArchiveWriter
 from .documents import ExceptionResult, ExtractionResult
 from .fred import compare_fred
 from .money import parse_money
 from .statements import reconcile, statement_balance
-from .validation import business_key, validation_rail
+from .validation import business_key
 
 LOGGER = logging.getLogger(__name__)
 
@@ -242,7 +243,7 @@ class CrashSimulation(RuntimeError):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
 def _json_default(value: Any) -> Any:
@@ -306,7 +307,7 @@ def _cents(value: Any, *, required: bool = False) -> int | None:
         if required:
             raise ValueError("money_missing")
         return None
-    return int(parsed * Decimal("100"))
+    return int(parsed * Decimal(100))
 
 
 def _field_cents(fields: dict[str, Any], cents_name: str, money_name: str) -> int | None:
@@ -362,7 +363,7 @@ class Ledger:
         self.archive = archive if isinstance(archive, ArchiveWriter) else ArchiveWriter(archive)
 
     @classmethod
-    def connect(cls, database: str | Path = ":memory:", archive: ArchiveWriter | str | Path | None = None) -> "Ledger":
+    def connect(cls, database: str | Path = ":memory:", archive: ArchiveWriter | str | Path | None = None) -> Ledger:
         return cls(database, archive)
 
     def close(self) -> None:

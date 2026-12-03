@@ -7,13 +7,12 @@ introducing a floating-point dollar calculation.
 
 from __future__ import annotations
 
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
 from openpyxl.styles import Font
-
 
 SHEETS: dict[str, tuple[str, ...]] = {
     "Invoices": (

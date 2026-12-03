@@ -5,8 +5,8 @@ kept as text (or Decimal/integer values) until they become a two-place
 Decimal.
 """
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 CENT = Decimal("0.01")

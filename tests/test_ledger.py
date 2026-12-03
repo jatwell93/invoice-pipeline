@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-import logging
-import sqlite3
 
 import pytest
 
