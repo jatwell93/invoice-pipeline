@@ -1,7 +1,7 @@
 """Configuration-driven buyer/entity matching."""
 
-from dataclasses import dataclass
 import re
+from dataclasses import dataclass
 from typing import Any
 
 ABN_WEIGHTS = (10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19)
@@ -21,7 +21,7 @@ def valid_abn(value: str | None) -> bool:
 
 
 def find_abn(text: str) -> str | None:
-    match = re.search(r"\bABN\s*[:#]?\s*((?:\d[ \u00a0]*){11})\b", text or "", re.I)
+    match = re.search(r"\bABN\s*[:#]?\s*((?:\d[ \u00a0]*){11})\b", text or "", re.IGNORECASE)
     if not match:
         return None
     return normalize_abn(match.group(1))
@@ -43,7 +43,7 @@ def match_entity_evidence(text: str, entities: list[dict[str, Any]], exclude_abn
             continue
         configured.append(entity)
 
-    observed_abns = [normalize_abn(match) for match in re.findall(r"\bABN\s*[:#]?\s*((?:\d[ \u00a0]*){11})\b", text or "", re.I)]
+    observed_abns = [normalize_abn(match) for match in re.findall(r"\bABN\s*[:#]?\s*((?:\d[ \u00a0]*){11})\b", text or "", re.IGNORECASE)]
     observed_abns = [value for value in observed_abns if value]
     excluded = normalize_abn(exclude_abn)
     observed_abns = [value for value in observed_abns if value != excluded]

@@ -1,9 +1,9 @@
 """Versioned JSON vendor packs and deterministic pack matching."""
 
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .entities import find_abn, valid_abn
@@ -86,7 +86,7 @@ def match_vendor(text: str, abn: str | None, packs: list[dict[str, Any]]) -> dic
 
 def apply_field(text: str, spec: str | dict[str, Any]) -> str | None:
     descriptor = {"regex": spec} if isinstance(spec, str) else spec
-    match = re.search(descriptor["regex"], text, re.S | re.I)
+    match = re.search(descriptor["regex"], text, re.DOTALL | re.IGNORECASE)
     if not match:
         return None
     group = descriptor.get("group", 1)

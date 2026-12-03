@@ -1,15 +1,15 @@
 """The single Step 1 watched-folder extraction path."""
 
 import argparse
+import json
+import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-import json
 from pathlib import Path
-import re
 from typing import Any
 
 from .classify import classify
-from .documents import ExceptionResult, ExtractionResult, SourceData, Verdict
+from .documents import ExceptionResult, ExtractionResult, Verdict
 from .entities import find_abn, match_entity_evidence
 from .llm import Fallback
 from .money import parse_money
@@ -18,8 +18,8 @@ from .validation import validation_rail
 from .vendors import extract_fields, load_packs, match_vendor_evidence
 
 DATE_FORMATS = ("%d/%m/%Y", "%d.%m.%Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d")
-FRED_SUPPLIER = re.compile(r"^Supplier Name:\s*(.+)$", re.I)
-FRED_DATE = re.compile(r"^Invoice Date:\s*(\d{1,2}/\d{1,2}/\d{4})$", re.I)
+FRED_SUPPLIER = re.compile(r"^Supplier Name:\s*(.+)$", re.IGNORECASE)
+FRED_DATE = re.compile(r"^Invoice Date:\s*(\d{1,2}/\d{1,2}/\d{4})$", re.IGNORECASE)
 FRED_INVOICE = re.compile(r"^\d{4,}[\w/-]*$")
 FRED_MONEY = re.compile(r"^\$?-?[\d,]+\.\d{2}$")
 
@@ -98,13 +98,13 @@ def validate_fred(report: dict[str, Any]) -> list[Verdict]:
     for supplier in report["suppliers"]:
         groups = [group["total"] for group in supplier["groups"] if isinstance(group.get("total"), Decimal)]
         total = supplier.get("total")
-        if not isinstance(total, Decimal) or not isinstance(sum(groups, Decimal("0")), Decimal) or abs(total - sum(groups, Decimal("0"))) > Decimal("0.02"):
+        if not isinstance(total, Decimal) or not isinstance(sum(groups, Decimal(0)), Decimal) or abs(total - sum(groups, Decimal(0))) > Decimal("0.02"):
             supplier_bad.append(supplier["name"])
         elif total is not None:
             all_supplier_totals.append(total)
         for group in supplier["groups"]:
             invoice_totals = [item["total"] for item in group["invoices"] if isinstance(item.get("total"), Decimal)]
-            if not isinstance(group.get("total"), Decimal) or abs(group["total"] - sum(invoice_totals, Decimal("0"))) > Decimal("0.02"):
+            if not isinstance(group.get("total"), Decimal) or abs(group["total"] - sum(invoice_totals, Decimal(0))) > Decimal("0.02"):
                 group_bad += 1
             for item in group["invoices"]:
                 key = (supplier["name"].casefold(), item["number"].upper())
@@ -114,7 +114,7 @@ def validate_fred(report: dict[str, Any]) -> list[Verdict]:
     grand = report.get("grand", {}).get("total") if report.get("grand") else None
     verdicts.append(Verdict("fred_supplier_totals", not supplier_bad, "supplier groups reconcile", {"bad": supplier_bad}))
     verdicts.append(Verdict("fred_group_totals", group_bad == 0, "invoice lines reconcile", {"bad_groups": group_bad}))
-    verdicts.append(Verdict("fred_grand_total", isinstance(grand, Decimal) and abs(grand - sum(all_supplier_totals, Decimal("0"))) <= Decimal("0.02"), "grand total reconciles", {"grand": str(grand) if grand is not None else None}))
+    verdicts.append(Verdict("fred_grand_total", isinstance(grand, Decimal) and abs(grand - sum(all_supplier_totals, Decimal(0))) <= Decimal("0.02"), "grand total reconciles", {"grand": str(grand) if grand is not None else None}))
     verdicts.append(Verdict("fred_duplicates", not duplicates, "supplier invoice numbers are unique", {"duplicates": duplicates}))
     verdicts.append(Verdict("fred_generated_date", isinstance(report.get("generated"), date), "generated date is present"))
     return verdicts

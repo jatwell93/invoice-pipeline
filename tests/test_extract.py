@@ -1,11 +1,10 @@
 """Synthetic contract tests; all source files are generated in pytest tmp_path."""
 
+import sys
+import zipfile
 from datetime import date
 from decimal import Decimal
-import json
-import sys
 from types import SimpleNamespace
-import zipfile
 
 import pytest
 
@@ -17,7 +16,6 @@ from pipeline.money import parse_money
 from pipeline.sources import read_source
 from pipeline.validation import business_key
 from pipeline.vendors import load_packs, match_vendor_evidence, validate_pack
-
 
 VENDOR_ABN = "69166626428"
 ENTITY_ABN = "46138739580"
@@ -43,7 +41,7 @@ def pack():
 
 
 def invoice_text(total="110.00", due="20/01/2026"):
-    return """Tax Invoice
+    return f"""Tax Invoice
 Synthetic Office Supplies
 ABN: 69 166 626 428
 Buyer ABN: 46 138 739 580
@@ -53,7 +51,7 @@ Due Date: {due}
 Ex GST: 100.00
 GST: 10.00
 Total: {total}
-""".format(total=total, due=due)
+"""
 
 
 def install_pdf(monkeypatch, markdown, pdf_type="text"):

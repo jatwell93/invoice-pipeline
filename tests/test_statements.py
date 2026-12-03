@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date
 from decimal import Decimal
-import logging
 
 import pytest
 
 from pipeline.documents import ExtractionResult
 from pipeline.ledger import Ledger
 from pipeline.statements import StatementFlag, reconcile, statement_balance
-
 
 PERIOD = {"entity_id": "E1", "supplier_id": "S1", "period_start": "2026-01-01", "period_end": "2026-01-31"}
 

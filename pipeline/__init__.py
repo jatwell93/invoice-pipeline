@@ -3,4 +3,4 @@
 from .extract import process, process_folder
 from .ledger import Ledger, initialize
 
-__all__ = ["process", "process_folder", "Ledger", "initialize"]
+__all__ = ["Ledger", "initialize", "process", "process_folder"]

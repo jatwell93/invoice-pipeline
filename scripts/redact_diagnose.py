@@ -60,7 +60,7 @@ def explain_remaining(path, data, terms, fakes):
                 # What was at this spot in the original? Shapes only (A=upper, a=lower, 9=digit).
                 clip = pymupdf.Rect(r.x0 - 3, r.y0 - 2, r.x1 + 3, r.y1 + 2)
                 was = before[pno].get_text(clip=clip)
-                now = after[pno].get_text(clip=clip)
+                now = page.get_text(clip=clip)
                 print(f"  line {n} page {pno + 1}: rect={tuple(round(x) for x in r)} same-spot-as-original={same} "
                       f"font={sorted({s['font'] for s in spans})} size={sorted({round(s['size'], 1) for s in spans})} "
                       f"inside-fake-text={from_fake}\n"

@@ -1,9 +1,9 @@
 """Watched-folder source readers with a dependency-light table path."""
 
-from pathlib import Path
 import re
-import zipfile
 import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
 
 from .documents import SourceData
 
