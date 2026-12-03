@@ -35,6 +35,14 @@ def _statement(*, lines: list[dict], supplier_id: str | None = "S1") -> Extracti
     return ExtractionResult(True, "statement", fields, {})
 
 
+def _credit_note() -> ExtractionResult:
+    fields = {
+        "entity_id": "E1", "supplier_id": "S1", "invoice_number": "CN-1", "ref_invoice": "INV-1",
+        "invoice_date": date(2026, 1, 5), "ex_gst": Decimal("-3.00"), "gst": Decimal("0.00"), "inc_gst": Decimal("-3.00"),
+    }
+    return ExtractionResult(True, "credit_note", fields, {})
+
+
 def test_statement_header_and_all_lines_persist_in_order(tmp_path):
     ledger = Ledger(":memory:", tmp_path)
     result = ledger.process(_statement(lines=[
@@ -64,9 +72,35 @@ def test_statement_replay_is_idempotent(tmp_path):
     assert len(ledger.table_rows("StatementReconciliations")) == 1
 
 
+def test_credit_line_reconciles_with_ledgered_credit_note(tmp_path):
+    ledger = Ledger(":memory:", tmp_path)
+    ledger.process(_credit_note(), b"credit note", source_identity="credit-1")
+    ledger.process(_statement(lines=[{"reference": "CN-1", "amount": Decimal("-3.00"), "role": "credit"}]), b"statement", source_identity="statement-1")
+    reconciliations = ledger.table_rows("StatementReconciliations")
+    assert [row["flag"] for row in reconciliations] == [StatementFlag.RECONCILED.value]
+    assert reconciliations[0]["statement_line_id"] == ledger.table_rows("StatementLines")[0]["id"]
+    assert reconciliations[0]["invoice_id"] == ledger.table_rows("Invoices")[0]["id"]
+
+
 def test_reconciled_requires_unique_exact_reference_and_cents():
     result = reconcile([_line("L1", "INV-1", 1000)], [_invoice("I1", "INV1", 1000)], **PERIOD)
     assert [(item.statement_line_id, item.invoice_id, item.flag) for item in result] == [("L1", "I1", StatementFlag.RECONCILED)]
+
+
+@pytest.mark.parametrize(
+    ("line", "invoices", "expected"),
+    [
+        (_line("L1", "INV-1", 1000), [_invoice("I1", "INV-1", 1000), _invoice("C1", "INV-1", -1000, document_type="credit_note")], [("L1", "I1", StatementFlag.RECONCILED), (None, "C1", StatementFlag.DIRECT)]),
+        (_line("L1", "CR-1", 1000, "credit"), [_invoice("C1", "CR-1", -1000, document_type="credit_note"), _invoice("I1", "CR-1", 1000)], [("L1", "C1", StatementFlag.RECONCILED), (None, "I1", StatementFlag.DIRECT)]),
+    ],
+)
+def test_credit_and_invoice_sides_match_separately(line, invoices, expected):
+    assert [(item.statement_line_id, item.invoice_id, item.flag) for item in reconcile([line], invoices, **PERIOD)] == expected
+
+
+def test_negative_amount_line_reconciles_with_credit_note():
+    result = reconcile([_line("L1", "CR-1", -1000)], [_invoice("C1", "CR-1", -1000, document_type="credit_note")], **PERIOD)
+    assert [(item.statement_line_id, item.invoice_id, item.flag) for item in result] == [("L1", "C1", StatementFlag.RECONCILED)]
 
 
 def test_invoice_direct_from_supplier_is_ledger_side_only():

@@ -88,40 +88,42 @@ def reconcile(
         row["_reference"] = normalize_reference(row.get("normalized_invoice_number") or row.get("invoice_number"))
         scoped.append(row)
 
-    line_groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    invoice_groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    # Candidates are grouped by reference, comparable amount and side.  The
+    # ledger stores a credit line as a magnitude (the role carries the sign)
+    # and a credit note as a negative total, so credit-side amounts compare
+    # by magnitude.  The side keeps a credit from competing with an invoice
+    # that shares its reference and amount.
+    line_groups: dict[tuple[str, int, bool], list[dict[str, Any]]] = {}
+    invoice_groups: dict[tuple[str, int, bool], list[dict[str, Any]]] = {}
     for line in lines:
         amount = line.get("amount_cents")
         role = line.get("role", "debit")
-        comparable = -amount if role == "credit" and isinstance(amount, int) and amount < 0 else amount
-        line["_comparable"] = comparable
+        credit = role == "credit" or (isinstance(amount, int) and amount < 0)
+        line["_key"] = (line["_reference"], abs(amount) if credit and isinstance(amount, int) else amount, credit)
         if role != "payment":
-            line_groups.setdefault((line["_reference"], comparable), []).append(line)
+            line_groups.setdefault(line["_key"], []).append(line)
     for row in scoped:
-        invoice_groups.setdefault((row["_reference"], row.get("total_cents")), []).append(row)
+        total = row.get("total_cents")
+        credit = row.get("document_type") == "credit_note"
+        row["_key"] = (row["_reference"], abs(total) if credit and isinstance(total, int) else total, credit)
+        invoice_groups.setdefault(row["_key"], []).append(row)
 
     results: list[ReconciliationItem] = []
     consumed: set[str] = set()
     for line in lines:
-        reference = line["_reference"]
-        amount = line["_comparable"]
-        role = line.get("role", "debit")
-        if role == "payment":
+        reference, amount, credit = line["_key"]
+        if line.get("role", "debit") == "payment":
             continue
         line_id = str(line.get("id"))
-        exact = invoice_groups.get((reference, amount), [])
-        duplicate = len(line_groups.get((reference, amount), [])) > 1 or len(exact) > 1
+        exact = invoice_groups.get(line["_key"], [])
+        duplicate = len(line_groups.get(line["_key"], [])) > 1 or len(exact) > 1
         if duplicate:
             results.append(ReconciliationItem(StatementFlag.DUPLICATE, "ambiguous_candidates", line_id, normalized_reference=reference, statement_amount_cents=amount))
             continue
-        credit_like = role == "credit" or (isinstance(line.get("amount_cents"), int) and line["amount_cents"] < 0)
-        credit_matches = [row for row in exact if row.get("document_type") == "credit_note"]
-        positive_matches = [row for row in exact if row.get("document_type") != "credit_note"]
-        candidates = credit_matches if credit_like else positive_matches
-        if credit_like and len(candidates) != 1:
+        if credit and len(exact) != 1:
             results.append(ReconciliationItem(StatementFlag.CREDIT, "credit_without_unique_match", line_id, normalized_reference=reference, statement_amount_cents=amount))
-        elif len(candidates) == 1:
-            row = candidates[0]
+        elif len(exact) == 1:
+            row = exact[0]
             invoice_id = str(row["id"])
             consumed.add(invoice_id)
             results.append(ReconciliationItem(StatementFlag.RECONCILED, "unique_exact_match", line_id, invoice_id, reference, amount, row.get("total_cents")))
@@ -135,7 +137,7 @@ def reconcile(
         invoice_id = str(row["id"])
         if invoice_id in consumed:
             continue
-        key = (row["_reference"], row.get("total_cents"))
+        key = row["_key"]
         reason = "ambiguous_candidates" if len(invoice_groups.get(key, [])) > 1 or len(line_groups.get(key, [])) > 1 else "no_statement_line"
         flag = StatementFlag.DUPLICATE if reason == "ambiguous_candidates" else StatementFlag.DIRECT
         results.append(ReconciliationItem(flag, reason, invoice_id=invoice_id, normalized_reference=row["_reference"], invoice_amount_cents=row.get("total_cents")))
