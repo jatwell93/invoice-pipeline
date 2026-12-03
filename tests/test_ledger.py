@@ -222,6 +222,77 @@ def test_retryable_failure_recovers_from_archive_after_restart(tmp_path: Path) -
     ledger.close()
 
 
+def _unwritable_archive(tmp_path: Path) -> Path:
+    """An archive root that is a regular file, so every archive write fails."""
+    root = tmp_path / "unwritable-archive"
+    root.write_bytes(b"not a directory")
+    return root
+
+
+def test_failed_archive_write_is_retried_on_resubmission(tmp_path: Path) -> None:
+    db_path = tmp_path / "retry.db"
+    ledger = Ledger(db_path, archive=_unwritable_archive(tmp_path))
+    first = ledger.process(_invoice(), b"retry-me", source_identity="rw1", document_id="drw1")
+    assert (first.state, first.category) == ("retryable_failure", "archive_write_failed")
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    disposition = restarted.process(_invoice(), b"retry-me", source_identity="rw1", document_id="drw1")
+    assert disposition.state == "ledgered"
+    assert restarted.archive.read(disposition.archive_reference) == b"retry-me"
+    assert restarted.state_history("drw1") == ["discovered", "retryable_failure", "archived", "ledgered"]
+    assert len(restarted.table_rows("Invoices")) == 1
+    restarted.close()
+
+
+def test_retried_record_recovers_after_a_crash_following_its_archive_write(tmp_path: Path) -> None:
+    db_path = tmp_path / "crash-on-retry.db"
+    ledger = Ledger(db_path, archive=_unwritable_archive(tmp_path))
+    ledger.process(_invoice(), b"retry-me", source_identity="rw2", document_id="drw2")
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    with pytest.raises(CrashSimulation):
+        restarted.process(_invoice(), b"retry-me", source_identity="rw2", document_id="drw2", simulate_crash_after_archive=True)
+    assert [item.state for item in restarted.recover()] == ["ledgered"]
+    assert len(restarted.table_rows("Invoices")) == 1
+    restarted.close()
+
+
+def test_unarchived_record_rejects_resubmission_with_different_bytes(tmp_path: Path) -> None:
+    db_path = tmp_path / "changed.db"
+    ledger = Ledger(db_path, archive=_unwritable_archive(tmp_path))
+    ledger.process(_invoice(), b"original-bytes", source_identity="rc1", document_id="drc1")
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    disposition = restarted.process(_invoice(), b"changed-bytes", source_identity="rc1", document_id="drc1")
+    assert (disposition.state, disposition.category) == ("exception", "source_identity_changed")
+    assert restarted.table_rows("Invoices") == []
+    assert not (tmp_path / "archive").exists()
+    restarted.close()
+
+
+def test_discovered_record_is_completed_on_resubmission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "discovered.db"
+    ledger = Ledger(db_path, archive=tmp_path / "archive")
+
+    def crash_before_archive(*args, **kwargs):
+        raise CrashSimulation("crash_before_archive")
+
+    monkeypatch.setattr(ledger.archive, "write", crash_before_archive)
+    with pytest.raises(CrashSimulation):
+        ledger.process(_invoice(), b"interrupted", source_identity="dv1", document_id="ddv1")
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    disposition = restarted.process(_invoice(), b"interrupted", source_identity="dv1", document_id="ddv1")
+    assert disposition.state == "ledgered"
+    assert restarted.state_history("ddv1") == ["discovered", "archived", "ledgered"]
+    assert len(restarted.table_rows("Invoices")) == 1
+    restarted.close()
+
+
 def test_transaction_rolls_back_on_terminal_write_failure(tmp_path: Path) -> None:
     ledger = Ledger(":memory:", archive=tmp_path / "archive")
     with pytest.raises(CrashSimulation):

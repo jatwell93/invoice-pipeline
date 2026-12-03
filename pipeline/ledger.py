@@ -409,7 +409,8 @@ class Ledger:
         ``source_identity`` is the stable message/attachment identity when one
         exists.  For folder-only use the content hash is a deterministic
         identity.  Replays return the prior disposition and never duplicate a
-        business row.
+        business row.  A record that was never archived (a failed archive
+        write, or a crash before it) is archived from the replayed bytes.
         """
         if not isinstance(source_bytes, (bytes, bytearray, memoryview)):
             raise TypeError("source_bytes must be bytes-like")
@@ -421,15 +422,24 @@ class Ledger:
         if existing is not None:
             if existing["state"] in TERMINAL_STATES:
                 return self._disposition_from_row(existing)
-            if existing["state"] in {"archived", "retryable_failure"}:
+            if existing["archive_reference"]:
                 if simulate_crash_after_archive:
                     return self._disposition_from_row(existing)
-                return self._finish(existing["document_id"], fail_terminal_write=fail_terminal_write)
-            # A source identity is immutable.  A different hash is safe to
-            # reject without replacing the archived object.
-            if existing["content_hash"] != content_hash:
-                return self._mark_safe_exception(existing["document_id"], "source_identity_changed")
-            return self._disposition_from_row(existing)
+            else:
+                # Recovery can only resume from an archive object, so a record
+                # that was never archived (a failed archive write, or a crash
+                # before it) is completed from the bytes in hand.
+                # A source identity is immutable: different bytes are rejected
+                # rather than archived in place of the original content.
+                if existing["content_hash"] != content_hash:
+                    return self._mark_safe_exception(existing["document_id"], "source_identity_changed")
+                failed = self._archive_document(
+                    existing["document_id"], data, original_name,
+                    simulate_crash_after_archive=simulate_crash_after_archive,
+                )
+                if failed is not None:
+                    return failed
+            return self._finish(existing["document_id"], fail_terminal_write=fail_terminal_write)
 
         timestamp = _now()
         fields_json = _metadata_json(result.fields)
@@ -447,20 +457,12 @@ class Ledger:
         self._record_state(safe_document_id, "discovered")
         self.connection.commit()
 
-        try:
-            entry = self.archive.write(data, source_name=original_name)
-        except ArchiveError:
-            return self._set_retryable(safe_document_id, "archive_write_failed")
-
-        timestamp = _now()
-        self.connection.execute(
-            "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? WHERE document_id = ?",
-            (entry.reference, timestamp, safe_document_id),
+        failed = self._archive_document(
+            safe_document_id, data, original_name,
+            simulate_crash_after_archive=simulate_crash_after_archive,
         )
-        self._record_state(safe_document_id, "archived")
-        self.connection.commit()
-        if simulate_crash_after_archive:
-            raise CrashSimulation("crash_after_archive")
+        if failed is not None:
+            return failed
         return self._finish(safe_document_id, fail_terminal_write=fail_terminal_write)
 
     # A named adapter is useful to callers that want to make the Step 1/Step 2
@@ -499,6 +501,34 @@ class Ledger:
         }
 
     process_many = process_batch
+
+    def _archive_document(
+        self,
+        document_id: str,
+        data: bytes,
+        original_name: str | None,
+        *,
+        simulate_crash_after_archive: bool = False,
+    ) -> Disposition | None:
+        """Write the archive object and move the record to ``archived``.
+
+        Returns a retryable disposition when the write fails.  Raises
+        :class:`CrashSimulation` after the write when asked to.
+        """
+        try:
+            entry = self.archive.write(data, source_name=original_name)
+        except ArchiveError:
+            return self._set_retryable(document_id, "archive_write_failed")
+        timestamp = _now()
+        self.connection.execute(
+            "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? WHERE document_id = ?",
+            (entry.reference, timestamp, document_id),
+        )
+        self._record_state(document_id, "archived")
+        self.connection.commit()
+        if simulate_crash_after_archive:
+            raise CrashSimulation("crash_after_archive")
+        return None
 
     def _set_retryable(self, document_id: str, category: str) -> Disposition:
         timestamp = _now()
