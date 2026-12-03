@@ -669,26 +669,15 @@ class Ledger:
         lines = fields.get("lines")
         if not isinstance(lines, (list, tuple)) or not lines:
             raise ValueError("missing_statement_lines")
-        timestamp = _now()
-        statement_id = str(uuid.uuid4())
-        self.connection.execute(
-            """INSERT INTO Statements(
-              id, document_id, entity_id, entity_name, supplier_id, supplier_name,
-              statement_number, statement_date, period_start, period_end,
-              opening_balance_cents, new_charges_cents, credits_cents,
-              payments_cents, closing_balance_cents, source_identity,
-              content_hash, archive_reference, processing_state, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'non_ledger', ?, ?)""",
-            (statement_id, row["document_id"], str(entity_id), fields.get("entity"),
-             str(supplier_id), fields.get("supplier"), fields.get("statement_number"),
-             _date_value(fields.get("statement_date")), period_start, period_end,
-             _field_cents(fields, "opening_balance_cents", "opening_balance"),
-             _field_cents(fields, "new_charges_cents", "new_charges"),
-             _field_cents(fields, "credits_cents", "credits"),
-             _field_cents(fields, "payments_cents", "payments"),
-             _field_cents(fields, "closing_balance_cents", "closing_balance"), row["source_identity"],
-             row["content_hash"], row["archive_reference"], timestamp, timestamp),
+        balances = (
+            _field_cents(fields, "opening_balance_cents", "opening_balance"),
+            _field_cents(fields, "new_charges_cents", "new_charges"),
+            _field_cents(fields, "credits_cents", "credits"),
+            _field_cents(fields, "payments_cents", "payments"),
+            _field_cents(fields, "closing_balance_cents", "closing_balance"),
         )
+        statement_id = str(uuid.uuid4())
+        line_rows = []
         for line_order, line in enumerate(lines):
             if not isinstance(line, dict):
                 raise ValueError("invalid_statement_line")
@@ -702,22 +691,36 @@ class Ledger:
             if source_cents is None:
                 raise ValueError("money_missing")
             amount_cents = abs(source_cents) if role in {"credit", "payment"} else source_cents
-            normalized = business_key("x", "x", reference)[2]
+            line_rows.append(
+                (str(uuid.uuid4()), statement_id, line_order, _date_value(line.get("date") or line.get("line_date")),
+                 reference, line.get("description"), business_key("x", "x", reference)[2], role, amount_cents, source_cents)
+            )
+
+        # Validation ends here: a ValueError raised after the first INSERT
+        # would leave a partial statement behind an exception disposition.
+        timestamp = _now()
+        self.connection.execute(
+            """INSERT INTO Statements(
+              id, document_id, entity_id, entity_name, supplier_id, supplier_name,
+              statement_number, statement_date, period_start, period_end,
+              opening_balance_cents, new_charges_cents, credits_cents,
+              payments_cents, closing_balance_cents, source_identity,
+              content_hash, archive_reference, processing_state, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'non_ledger', ?, ?)""",
+            (statement_id, row["document_id"], str(entity_id), fields.get("entity"),
+             str(supplier_id), fields.get("supplier"), fields.get("statement_number"),
+             _date_value(fields.get("statement_date")), period_start, period_end,
+             *balances, row["source_identity"], row["content_hash"], row["archive_reference"], timestamp, timestamp),
+        )
+        for values in line_rows:
             self.connection.execute(
                 """INSERT INTO StatementLines(
                    id, statement_id, line_order, line_date, reference, description,
                    normalized_reference, role, amount_cents, source_amount_cents, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                 (str(uuid.uuid4()), statement_id, line_order, _date_value(line.get("date") or line.get("line_date")),
-                 reference, line.get("description"), normalized, role, amount_cents, source_cents, timestamp),
+                (*values, timestamp),
             )
-        balance = statement_balance(
-            _field_cents(fields, "opening_balance_cents", "opening_balance"),
-            _field_cents(fields, "new_charges_cents", "new_charges"),
-            _field_cents(fields, "credits_cents", "credits"),
-            _field_cents(fields, "payments_cents", "payments"),
-            _field_cents(fields, "closing_balance_cents", "closing_balance"),
-        )
+        balance = statement_balance(*balances)
         self.connection.execute(
             """INSERT INTO StatementBalanceResults(statement_id, calculated_closing_cents,
                stated_closing_cents, difference_cents, balanced, reason_code, created_at, updated_at)

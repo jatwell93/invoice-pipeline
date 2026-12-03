@@ -139,6 +139,19 @@ def test_statement_and_lines_preserve_order_and_exact_values(tmp_path: Path) -> 
     ledger.close()
 
 
+def test_rejected_statement_leaves_no_statement_rows(tmp_path: Path) -> None:
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    broken = _statement(lines=(
+        {"date": date(2026, 1, 5), "reference": "INV-1", "description": "goods", "amount": Decimal("110.00")},
+        {"date": date(2026, 1, 6), "reference": "INV-2", "description": "goods"},
+    ))
+    disposition = ledger.process(broken, b"statement-bytes", source_identity="s2", document_id="ds2")
+    assert (disposition.state, disposition.category) == ("exception", "money_missing")
+    assert ledger.table_rows("Statements") == []
+    assert ledger.table_rows("StatementLines") == []
+    ledger.close()
+
+
 def test_payment_allocation_is_exact_unique_and_referential(tmp_path: Path) -> None:
     ledger = Ledger(":memory:", archive=tmp_path / "archive")
     ledger.process(_invoice(), b"inv", source_identity="p-src", document_id="dp1")
