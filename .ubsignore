@@ -15,3 +15,8 @@ fixtures/
 # sources.md, findings.md, rounds/) is scanned and any finding is a recorded
 # decision, not a silent skip. Scoped to the same boundary as .gitignore.
 research/invoice-automation/examples/
+.venv/
+__pycache__/
+.pytest_cache/
+tooling/
+tools/
