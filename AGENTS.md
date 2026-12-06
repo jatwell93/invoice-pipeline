@@ -2,45 +2,39 @@
 
 Read [`CLAUDE.md`](CLAUDE.md) and [`PLAN.md`](PLAN.md) first — privacy rules (`~/invoice-private/` never read/listed; `python3 scripts/leak_scan.py` before fixtures/commits), `needs-user` (`NU-1..NU-16`), and the **Software Factory Trial Context** in `CLAUDE.md` apply to every session.
 
-## Primary harness (Trial 1): CodeAF — lean Fusion-style loop
+## Active harness: oh-my-openagent
 
-Operator-led stages (CodeAF Teams groups chats; **it does not enforce order**). You are the human coordinator.
+Operator runs OmO as `devagent`: `/ulw-plan` → `/ulw-execute`. Cursor coaches only; the harness owns plan/review/implement. Do **not** invent a Fusion board, mission cards, or digraph mid-task.
 
-| Stage | Role chat | Artifact | Gate before next |
-|---|---|---|---|
-| 1. Plan | **Planner** | `.scratch/<slice>-plan.md` | Operator OK |
-| 2. Spec | **Planner** (same chat or Spec) | `.scratch/<slice>-spec.md` (acceptance tests + file list) | **Reviewer** plan/spec review |
-| 3. Execute | **Implementer** | product diff only | Operator-run: `pytest -q`, `ubs -q .` (Critical 0; exit 2 tooling OK if documented), `git diff --check`, non-empty product diff; owner `leak_scan` when touching fixtures |
-| 4. Review | **Reviewer** | approve / changes-requested | If changes: one Implementer repair + re-gate |
-| 5. Commit | **Operator** (not the agent) | local commit on trial branch | No push/merge in this trial |
+### Current slice: Step 4 IMAP ingest
 
-### Current slice: `ledger` (PLAN.md §8 Step 2)
+- **Approved plan (Stage 1–2 artifact for this run):** [`.omo/plans/step-4-ingest.md`](.omo/plans/step-4-ingest.md)
+- **Plan-reviewer receipt:** [`.omo/drafts/step-4-ingest.md`](.omo/drafts/step-4-ingest.md)
+- Build on the committed Steps 1–3 path (`pipeline/` extract + ledger). Do **not** re-litigate those steps.
 
-- Artifacts: `.scratch/ledger-plan.md` → `.scratch/ledger-spec.md`
-- Build on the committed extract path (`pipeline/` extract modules). Do **not** re-litigate Step 1.
-- In scope (Step 2 only): SQLite schema (Invoices, Statements, StatementLines, Payments, PaymentAllocations, Exceptions) + xlsx view generator + archive writer + transactional processing states and crash recovery.
-- Out of scope this run: statement reconciliation logic, Fred variance jobs, IMAP ingest, bank matching, pay-run Y/N import, OCR, ops/systemd, live LLM.
-- Synthetic tests only unless operator has completed redact→`leak_scan`→eye-check for any persistent fixture. Prefer in-memory/temp DB and temp archive dirs.
-- Do **not** invent a Fusion board, mission cards, or digraph mid-task.
-- **Merge agent:** not used unless operator adds one for worktree handoff.
+**In scope (this plan only):**
 
-Project `.codeaf/config.json` requests tool approval; it is not a filesystem sandbox. Run product chats as user `devagent` (Layer 1 / NU-2).
+- Read-only IMAP → ledger ingest: config + secrets loading, TLS-verified mailbox client, attachment walk (incl. forward-as-attachment), crash-safe poll core with cursor/counts, recovery, and `invoice-ingest` CLI (`invoice-ingest --config <file.json>`).
+- Four additive ingest tables + two ledger methods; watched-folder `invoice-extract` path and existing tests stay green.
+- Deterministic offline tests only (fake mailbox / scripted IMAP, injected clock/faults, synthetic bytes). **No network in tests.**
 
-Log runs in `../software-factory/trials/codeaf.md`.
+**Out of scope (this run):**
 
-## Context hygiene (important)
+- systemd timer, digest, schedule (Step 9); PAID-evidence / sender auth (Step 7); vendor matching, OCR, LLM, pack/rule changes; statement/Fred/`views.py` changes; mailbox mutation / IMAP IDLE; Spam/Trash; ZIP/TNEF/`.msg`; new third-party deps; real docs/credentials in tests or git.
+- **First live mailbox poll** is owner-run only (NU-10 activation gate). The agent never runs it and never reads `~/invoice-private/`.
 
-For CodeAF Trial 1, **do not read or follow**:
+**N1 (executor):** when writing `FakeMailbox` tests, keep the default folder the literal `[Gmail]/All Mail` (plan todo 6).
 
-- `.fabro/` (Fabro project config — optional alternate harness)
-- `tooling/fabro-skills/` (parked `to-spec` / `to-graph-viz` — kept out of `.agents/skills` so CodeAF does not auto-load them)
+### Verification / ship
 
-Prefer `PLAN.md`, `CLAUDE.md`, this file, `pipeline/`, `scripts/`, and `.scratch/`.
+Agent-run gates from repo root (see plan): `pytest -q`, `ruff check .`, `ubs -q .` (Critical 0; exit 2 tooling OK when the output documents it), `git diff --check`. Commit is **operator-only** on the trial branch; no push/merge unless the operator uses an explicit `--make-pr` delivery path.
 
-## Optional Fabro path (only if operator explicitly asks)
+### Token hygiene
 
-Skills live under `tooling/fabro-skills/` (not on the CodeAF shelf). If you explicitly run Fabro:
+Prefer rtk-wrapped `ls` / `grep` / `find`. Avoid dumping large files; read plan sections as needed (do not paste the whole plan into context).
 
-1. `to-spec` → slice spec  
-2. `to-graph-viz` → `.fabro/workflows/<slug>/`  
-3. `fabro run` → implement → review+UBS → verify → ship  
+## Other harnesses (not active)
+
+CodeAF (Teams Planner/Reviewer/Implementer) and Fabro were earlier trial harnesses for this repo. They are **not** active for Step 4. Do not read or follow `.fabro/` or `tooling/fabro-skills/` unless the operator explicitly asks. Prefer `PLAN.md`, `CLAUDE.md`, this file, `pipeline/`, `scripts/`, and `.omo/plans/step-4-ingest.md`.
+
+Log OmO trial notes in `../software-factory/trials/oh-my-openagent.md` (operator/Cursor may also update that file).
