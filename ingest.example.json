@@ -1,0 +1,11 @@
+{
+  "username": "<invoices mailbox address>",
+  "secrets_file": "<absolute path of the owner-only secrets file, mode 0600>",
+  "since_date": "<YYYY-MM-DD, first day of mail to read>",
+  "ledger_db": "<absolute path of the ledger database>",
+  "archive_dir": "<absolute path of the archive folder>",
+  "entities": [{"id": "<store id>", "name": "<store name>", "abn": "<buyer ABN>"}],
+  "host": "imap.gmail.com",
+  "port": 993,
+  "timeout_seconds": 60
+}

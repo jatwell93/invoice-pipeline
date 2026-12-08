@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from pipeline.archive import ArchiveWriter
+from pipeline.archive import ArchiveError, ArchiveWriter
 from pipeline.documents import ExceptionResult, ExtractionResult
 from pipeline.ledger import CrashSimulation, Ledger, create_schema
 
@@ -380,4 +381,300 @@ def test_logs_contain_no_document_content(tmp_path: Path, caplog: pytest.LogCapt
         ledger.process(_invoice(invoice_number="NO-LEAK-INV"), b"VISIBLE-SOURCE-BYTES", source_identity="log1", document_id="dlog1")
     assert "VISIBLE-SOURCE-BYTES" not in caplog.text
     assert "NO-LEAK-INV" not in caplog.text
+    ledger.close()
+
+
+def test_ingest_tables_exist_and_enforce_identity() -> None:
+    connection = sqlite3.connect(":memory:")
+    create_schema(connection)
+    tables = {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert {"IngestRuns", "IngestMailboxes", "IngestMessages", "IngestAttachments"} <= tables
+    connection.execute(
+        "INSERT INTO IngestRuns(account, folder, status, event_watermark, started_at)"
+        " VALUES ('acc', '[Gmail]/All Mail', 'running', 0, 't')"
+    )
+    connection.execute(
+        "INSERT INTO IngestMessages(account, folder, uidvalidity, uid, first_run_id)"
+        " VALUES ('acc', '[Gmail]/All Mail', 1, 101, 1)"
+    )
+    connection.execute(
+        "INSERT INTO IngestAttachments(message_row_id, part_path, last_run_id, created_at, updated_at)"
+        " VALUES (1, '0.1', 1, 't', 't')"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO IngestMessages(account, folder, uidvalidity, uid, first_run_id)"
+            " VALUES ('acc', '[Gmail]/All Mail', 1, 101, 1)"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO IngestAttachments(message_row_id, part_path, last_run_id, created_at, updated_at)"
+            " VALUES (1, '0.1', 1, 't', 't')"
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute(
+            "INSERT INTO IngestAttachments(message_row_id, part_path, last_run_id, created_at, updated_at)"
+            " VALUES (999, '0.2', 1, 't', 't')"
+        )
+    connection.close()
+
+
+def test_existing_database_gains_ingest_tables_on_reopen(tmp_path: Path) -> None:
+    db_path = tmp_path / "upgrade.db"
+    ledger = Ledger(db_path, archive=tmp_path / "archive")
+    ledger.process(_invoice(), b"upgrade-bytes", source_identity="up1", document_id="dup1")
+    ledger.close()
+
+    connection = sqlite3.connect(db_path)
+    for table in ("IngestAttachments", "IngestMessages", "IngestMailboxes", "IngestRuns"):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
+    connection.commit()
+    connection.close()
+
+    reopened = Ledger(db_path, archive=tmp_path / "archive")
+    tables = {
+        row[0]
+        for row in reopened.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert {"IngestRuns", "IngestMailboxes", "IngestMessages", "IngestAttachments"} <= tables
+    invoices = reopened.table_rows("Invoices")
+    assert len(invoices) == 1
+    assert invoices[0]["total_cents"] == 11000
+    assert reopened.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    reopened.close()
+
+
+def test_record_unarchived_source_is_terminal_visible_and_idempotent(tmp_path: Path) -> None:
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    first = ledger.record_unarchived_source(
+        "imap:1f2a3b4c:[Gmail]/All Mail:7:101:2", category="source_unavailable"
+    )
+    second = ledger.record_unarchived_source(
+        "imap:1f2a3b4c:[Gmail]/All Mail:7:101:2", category="source_unavailable"
+    )
+    assert first.document_id == second.document_id
+    assert (first.state, second.state) == ("exception", "exception")
+    assert (first.category, second.category) == ("source_unavailable", "source_unavailable")
+    assert first.archive_reference is None
+    exceptions = ledger.table_rows("Exceptions")
+    assert len(exceptions) == 1
+    assert exceptions[0]["category"] == "source_unavailable"
+    assert exceptions[0]["detail"] == "category:source_unavailable"
+    row = ledger.connection.execute(
+        "SELECT state FROM Processing WHERE document_id = ?", (first.document_id,)
+    ).fetchone()
+    assert row["state"] == "exception"
+    archive_objects = list((tmp_path / "archive").rglob("*")) if (tmp_path / "archive").exists() else []
+    assert not archive_objects
+    delivered = ledger.process(_invoice(), b"real-bytes", source_identity="imap:1f2a3b4c:[Gmail]/All Mail:8:501:2")
+    assert delivered.state == "ledgered"
+    ledger.close()
+
+
+def test_record_unarchived_source_sanitises_category_and_stays_quiet(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    with caplog.at_level(logging.WARNING):
+        disposition = ledger.record_unarchived_source(
+            "imap:quiet:7:1:1", category="Message Malformed!"
+        )
+    assert disposition.category == "message_malformed_"
+    assert caplog.records == []
+    ledger.close()
+
+
+def test_retire_unarchived_retryable_breaks_replay_and_keeps_history(tmp_path: Path) -> None:
+    db_path = tmp_path / "retire.db"
+    ledger = Ledger(db_path, archive=_unwritable_archive(tmp_path))
+    failed = ledger.process(_invoice(), b"retire-me", source_identity="rt1", document_id="drt1")
+    assert (failed.state, failed.category) == ("retryable_failure", "archive_write_failed")
+    rows_before = ledger.connection.execute("SELECT COUNT(*) FROM Processing").fetchone()[0]
+    events_before = ledger.connection.execute("SELECT COUNT(*) FROM ProcessingEvents").fetchone()[0]
+    ledger.retire_unarchived_retryable("drt1", source_identity="rt1")
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    row = restarted.connection.execute("SELECT * FROM Processing WHERE document_id = 'drt1'").fetchone()
+    assert row["source_identity"] == "rt1:retired"
+    assert row["content_hash"].startswith("retired:")
+    assert row["state"] == "exception"
+    assert row["error_category"] == "source_unavailable"
+    assert restarted.state_history("drt1")[-1] == "exception"
+    disposition = restarted.process(_invoice(), b"retire-me", source_identity="rt1")
+    assert "archived" in restarted.state_history(disposition.document_id)
+    assert disposition.document_id != "drt1"
+    rows_after = restarted.connection.execute("SELECT COUNT(*) FROM Processing").fetchone()[0]
+    events_after = restarted.connection.execute("SELECT COUNT(*) FROM ProcessingEvents").fetchone()[0]
+    assert rows_after > rows_before
+    assert events_after > events_before
+    restarted.close()
+
+
+def test_standalone_retirement_does_not_reserve_the_content_derived_id(tmp_path: Path) -> None:
+    db_path = tmp_path / "retire-derived.db"
+    data = b"synthetic content-derived replay key"
+    with closing(Ledger(db_path, archive=_unwritable_archive(tmp_path))) as ledger:
+        failed = ledger.process(_invoice(), data, source_identity="old-uid")
+        ledger.retire_unarchived_retryable(failed.document_id, source_identity="old-uid")
+
+    with closing(Ledger(db_path, archive=tmp_path / "archive")) as ledger:
+        resend = ledger.process(_invoice(), data, source_identity="fresh-uid")
+        assert resend.state == "ledgered"
+        assert resend.document_id != failed.document_id
+        assert ledger.process(_invoice(), data, source_identity="duplicate-uid") == resend
+        assert [row["document_id"] for row in ledger.table_rows("Invoices")] == [resend.document_id]
+        assert [row["category"] for row in ledger.table_rows("Exceptions")] == ["source_unavailable"]
+        assert ledger.state_history(failed.document_id) == ["discovered", "retryable_failure", "exception"]
+
+
+def test_recover_archived_only_skips_rows_without_an_archive_object(tmp_path: Path) -> None:
+    db_path = tmp_path / "archived-only.db"
+    ledger = Ledger(db_path, archive=_unwritable_archive(tmp_path))
+    unarchived = ledger.process(_invoice(), b"never-archived", source_identity="ao1", document_id="dao1")
+    assert unarchived.state == "retryable_failure"
+    before = ledger.connection.execute(
+        "SELECT state, error_category, attempts FROM Processing WHERE document_id = 'dao1'"
+    ).fetchone()
+    assert ledger.recover(archived_only=True) == []
+    after = ledger.connection.execute(
+        "SELECT state, error_category, attempts FROM Processing WHERE document_id = 'dao1'"
+    ).fetchone()
+    assert tuple(before) == tuple(after)
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=tmp_path / "archive")
+    with pytest.raises(CrashSimulation):
+        restarted.process(
+            _invoice(),
+            b"crash-archived-only",
+            source_identity="ao2",
+            document_id="dao2",
+            simulate_crash_after_archive=True,
+        )
+    recovered = restarted.recover(archived_only=True)
+    assert len(recovered) == 1
+    assert recovered[0].state == "ledgered"
+    left = restarted.connection.execute(
+        "SELECT state, error_category, attempts FROM Processing WHERE document_id = 'dao1'"
+    ).fetchone()
+    assert tuple(left) == tuple(after)
+    restarted.close()
+
+
+def _seed_ingest_occurrence(ledger: Ledger, uid: int, content_hash: str, *, settled: int) -> None:
+    ledger.connection.execute(
+        "INSERT INTO IngestRuns(account, folder, status, event_watermark, started_at)"
+        " VALUES ('acc', '[Gmail]/All Mail', 'running', 0, 't')"
+    )
+    ledger.connection.execute(
+        "INSERT INTO IngestMessages(account, folder, uidvalidity, uid, first_run_id)"
+        " VALUES ('acc', '[Gmail]/All Mail', 1, ?, 1)",
+        (uid,),
+    )
+    ledger.connection.execute(
+        "INSERT INTO IngestAttachments(message_row_id, part_path, content_hash, settled, last_run_id, created_at, updated_at)"
+        " VALUES (?, '0.1', ?, ?, 1, 't', 't')",
+        (ledger.connection.execute("SELECT MAX(id) FROM IngestMessages").fetchone()[0], content_hash, settled),
+    )
+    ledger.connection.commit()
+
+
+def test_recover_adopt_unlinked_surfaces_corrupt_but_continues_past_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    def park_unarchived(ledger: Ledger, identity: str, document_id: str, data: bytes) -> None:
+        def halt(content: bytes, source_name: str | None = None) -> None:
+            raise RuntimeError("halt")
+
+        monkeypatch.setattr(ledger.archive, "write", halt)
+        try:
+            ledger.process(_invoice(), data, source_identity=identity, document_id=document_id)
+        except RuntimeError:
+            pass
+        monkeypatch.undo()
+
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    park_unarchived(ledger, "cm1", "dcm1", b"corrupt-me")
+    park_unarchived(ledger, "cm2", "dcm2", b"missing-me")
+    _seed_ingest_occurrence(ledger, 1, hashlib.sha256(b"corrupt-me").hexdigest(), settled=0)
+    _seed_ingest_occurrence(ledger, 2, hashlib.sha256(b"missing-me").hexdigest(), settled=0)
+    corrupt_hash = hashlib.sha256(b"corrupt-me").hexdigest()
+    corrupt_path = ledger.archive.path_for(f"objects/{corrupt_hash[:2]}/{corrupt_hash}")
+    corrupt_path.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_path.write_bytes(b"tampered-bytes")
+    with pytest.raises(ArchiveError) as raised:
+        ledger.recover(adopt_unlinked=True)
+    assert str(raised.value) == "archive_integrity_failed"
+    corrupt_row = ledger.connection.execute(
+        "SELECT state, archive_reference FROM Processing WHERE document_id = 'dcm1'"
+    ).fetchone()
+    assert (corrupt_row["state"], corrupt_row["archive_reference"]) == ("discovered", None)
+    corrupt_path.write_bytes(b"corrupt-me")
+    ledger.archive.write(b"missing-me")
+    missing_hash = hashlib.sha256(b"missing-me").hexdigest()
+    assert ledger.archive.path_for(f"objects/{missing_hash[:2]}/{missing_hash}").exists()
+    recovered = ledger.recover(adopt_unlinked=True)
+    assert [item.state for item in recovered] == ["ledgered", "ledgered"]
+    for document_id in ("dcm1", "dcm2"):
+        row = ledger.connection.execute(
+            "SELECT state, archive_reference FROM Processing WHERE document_id = ?", (document_id,)
+        ).fetchone()
+        assert row["state"] == "ledgered"
+    ledger.close()
+
+
+def test_recover_adopt_unlinked_requires_unsettled_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+
+    def halt(content: bytes, source_name: str | None = None) -> None:
+        raise RuntimeError("halt")
+
+    monkeypatch.setattr(ledger.archive, "write", halt)
+    rows = {
+        "unmatched": b"unmatched-me",
+        "settled": b"settled-me",
+        "open": b"open-me",
+    }
+    for document_id, data in rows.items():
+        with pytest.raises(RuntimeError):
+            ledger.process(_invoice(), data, source_identity=f"ad-{document_id}", document_id=document_id)
+    monkeypatch.undo()
+
+    for data in rows.values():
+        ledger.archive.write(data)
+    _seed_ingest_occurrence(ledger, 1, hashlib.sha256(b"settled-me").hexdigest(), settled=1)
+    _seed_ingest_occurrence(ledger, 2, hashlib.sha256(b"open-me").hexdigest(), settled=0)
+
+    snapshots_before = {
+        document_id: tuple(
+            ledger.connection.execute(
+                "SELECT state, archive_reference, error_category, attempts FROM Processing WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+        )
+        for document_id in rows
+    }
+    recovered = ledger.recover(archived_only=True, adopt_unlinked=True)
+    assert [item.document_id for item in recovered] == ["open"]
+    for document_id in ("unmatched", "settled"):
+        after = ledger.connection.execute(
+            "SELECT state, archive_reference, error_category, attempts FROM Processing WHERE document_id = ?",
+            (document_id,),
+        ).fetchone()
+        assert tuple(after) == snapshots_before[document_id]
+    open_row = ledger.connection.execute(
+        "SELECT state, archive_reference FROM Processing WHERE document_id = 'open'"
+    ).fetchone()
+    assert open_row["state"] == "ledgered"
+    assert open_row["archive_reference"] is not None
     ledger.close()
