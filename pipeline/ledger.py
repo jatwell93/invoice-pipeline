@@ -16,6 +16,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -223,6 +224,61 @@ CREATE INDEX IF NOT EXISTS idx_payment_source ON Payments(source_identity);
 CREATE INDEX IF NOT EXISTS idx_allocations_payment ON PaymentAllocations(payment_id);
 CREATE INDEX IF NOT EXISTS idx_allocations_invoice ON PaymentAllocations(invoice_id);
 CREATE INDEX IF NOT EXISTS idx_exception_state ON Exceptions(state);
+CREATE TABLE IF NOT EXISTS IngestRuns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    folder TEXT,
+    status TEXT NOT NULL CHECK (status IN ('running','completed','pending_work','observed','failed')),
+    mode TEXT NOT NULL DEFAULT 'producing' CHECK (mode IN ('producing','observe')),
+    error_category TEXT,
+    uidvalidity INTEGER,
+    cursor_before INTEGER,
+    cursor_after INTEGER,
+    event_watermark INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    counts_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS IngestMailboxes (
+    account TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    last_uid INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account, folder)
+);
+CREATE TABLE IF NOT EXISTS IngestMessages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    uidvalidity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    from_address TEXT,
+    header_message_id TEXT,
+    internal_date TEXT,
+    first_run_id INTEGER NOT NULL REFERENCES IngestRuns(id),
+    fetched_at TEXT,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','fetched','unavailable')),
+    UNIQUE(account, folder, uidvalidity, uid)
+);
+CREATE TABLE IF NOT EXISTS IngestAttachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_row_id INTEGER NOT NULL REFERENCES IngestMessages(id) ON DELETE CASCADE,
+    part_path TEXT NOT NULL,
+    suffix TEXT,
+    content_hash TEXT,
+    document_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','ledgered','non_ledger','exception','retryable_failure')),
+    category TEXT,
+    settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0,1)),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_run_id INTEGER NOT NULL REFERENCES IngestRuns(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(message_row_id, part_path)
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_run_status ON IngestRuns(status, id);
+CREATE INDEX IF NOT EXISTS idx_ingest_attachment_open ON IngestAttachments(settled, state);
 """
 
 
@@ -387,7 +443,10 @@ class Ledger:
 
     def _find_existing(self, source_identity: str, content_hash: str, document_id: str) -> sqlite3.Row | None:
         return self.connection.execute(
-            "SELECT * FROM Processing WHERE source_identity = ? OR content_hash = ? OR document_id = ? ORDER BY created_at LIMIT 1",
+            """SELECT * FROM Processing
+               WHERE source_identity = ? OR content_hash = ?
+                  OR (document_id = ? AND content_hash NOT LIKE 'retired:%')
+               ORDER BY created_at LIMIT 1""",
             (source_identity, content_hash, document_id),
         ).fetchone()
 
@@ -441,6 +500,16 @@ class Ledger:
                 if failed is not None:
                     return failed
             return self._finish(existing["document_id"], fail_terminal_write=fail_terminal_write)
+
+        # A retired row keeps its primary key and event history, but does not
+        # own the live replay identity. Choose a free key for the new row.
+        base_id = safe_document_id
+        suffix = 0
+        while self.connection.execute(
+            "SELECT 1 FROM Processing WHERE document_id = ?", (safe_document_id,),
+        ).fetchone() is not None:
+            suffix += 1
+            safe_document_id = f"{base_id}-{suffix}"
 
         timestamp = _now()
         fields_json = _metadata_json(result.fields)
@@ -769,11 +838,110 @@ class Ledger:
             self._record_state(document_id, "exception")
         return Disposition(document_id, "exception", row["archive_reference"], category)
 
-    def recover(self) -> list[Disposition]:
-        """Resume archived/retryable work using only archive references."""
+    def retire_unarchived_retryable(
+        self, document_id: str, *, source_identity: str, commit: bool = True, record_exception: bool = True,
+    ) -> None:
+        """Retire an unarchived retryable row so its bytes can never replay.
+
+        Keep the row and events for audit. Ingest uses ``commit=False`` to own
+        the transaction and ``record_exception=False`` when its separate
+        occurrence record already provides the owner-visible exception.
+        """
+        row = self.connection.execute("SELECT * FROM Processing WHERE document_id = ?", (document_id,)).fetchone()
+        if row is None:
+            raise KeyError(document_id)
+        if row["state"] != "retryable_failure" or row["archive_reference"] is not None:
+            raise ValueError("retire_requires_unarchived_retryable")
+        with (self.connection if commit else nullcontext()):
+            self.connection.execute(
+                """UPDATE Processing
+                   SET source_identity = ?, content_hash = ?, state = 'exception',
+                       error_category = 'source_unavailable', updated_at = ?
+                   WHERE document_id = ?""",
+                (source_identity + ":retired", f"retired:{document_id}", _now(), document_id),
+            )
+            self._record_state(document_id, "exception")
+            if record_exception:
+                retired = self.connection.execute(
+                    "SELECT * FROM Processing WHERE document_id = ?", (document_id,),
+                ).fetchone()
+                self._insert_exception(retired, "source_unavailable", retryable=False)
+
+    def record_unarchived_source(
+        self, source_identity: str, *, category: str, commit: bool = True,
+    ) -> Disposition:
+        """Record a terminal, owner-visible exception for unarchived bytes.
+
+        No archive object is written, so a later real delivery of the same
+        content still ledgers under its own identity. With ``commit=False``,
+        the caller owns the transaction and must commit or roll back.
+        """
+        existing = self._find_existing(source_identity, "", "")
+        if existing is not None:
+            return self._disposition_from_row(existing)
+        safe_category = _safe_category(category, "source_unavailable")
+        content_hash = hashlib.sha256(b"unarchived-source\x00" + source_identity.encode("utf-8")).hexdigest()
+        document_id = f"doc-{content_hash[:24]}"
+        timestamp = _now()
+        with (self.connection if commit else nullcontext()):
+            self.connection.execute(
+                """INSERT INTO Processing(document_id, source_identity, content_hash,
+                   original_name, kind, accepted, fields_json, provenance_json,
+                   exceptions_json, state, error_category, created_at, updated_at)
+                   VALUES (?, ?, ?, NULL, NULL, 0, '{}', '{}', ?, 'exception', ?, ?, ?)""",
+                (document_id, source_identity, content_hash,
+                 _metadata_json([safe_category]), safe_category, timestamp, timestamp),
+            )
+            row = self.connection.execute("SELECT * FROM Processing WHERE document_id = ?", (document_id,)).fetchone()
+            self._record_state(document_id, "exception")
+            self._insert_exception(row, safe_category, retryable=False)
+        return Disposition(document_id, "exception", None, safe_category)
+
+    def _adopt_unlinked_objects(self) -> None:
+        """Link unarchived rows to objects already present in the archive.
+
+        Only a verified 64-character lowercase SHA-256 hash matching an
+        unsettled document occurrence is adopted; a missing object leaves the
+        row untouched for byte re-fetch, and any other archive failure
+        surfaces to the caller (rows stay open) so the recovery run can be
+        reported as ``archive_recovery_failed``.
+        """
         rows = self.connection.execute(
-            "SELECT document_id FROM Processing WHERE state IN ('archived','retryable_failure') ORDER BY created_at, document_id"
+            """SELECT document_id, content_hash FROM Processing
+               WHERE state IN ('discovered','retryable_failure') AND archive_reference IS NULL
+                 AND EXISTS (
+                     SELECT 1 FROM IngestAttachments
+                     WHERE IngestAttachments.content_hash = Processing.content_hash
+                       AND IngestAttachments.settled = 0
+                 )
+               ORDER BY created_at, document_id"""
         ).fetchall()
+        for row in rows:
+            content_hash = row["content_hash"]
+            if not re.fullmatch(r"[0-9a-f]{64}", content_hash):
+                continue
+            reference = f"objects/{content_hash[:2]}/{content_hash}"
+            try:
+                self.archive.read(reference)
+            except ArchiveError as exc:
+                if isinstance(getattr(exc, "__cause__", None), FileNotFoundError):
+                    continue
+                raise
+            with self.connection:
+                self.connection.execute(
+                    "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? WHERE document_id = ?",
+                    (reference, _now(), row["document_id"]),
+                )
+                self._record_state(row["document_id"], "archived")
+
+    def recover(self, *, archived_only: bool = False, adopt_unlinked: bool = False) -> list[Disposition]:
+        """Resume archived/retryable work using only archive references."""
+        if adopt_unlinked:
+            self._adopt_unlinked_objects()
+        query = "SELECT document_id FROM Processing WHERE state IN ('archived','retryable_failure')"
+        if archived_only:
+            query += " AND archive_reference IS NOT NULL"
+        rows = self.connection.execute(query + " ORDER BY created_at, document_id").fetchall()
         return [self._finish(row[0]) for row in rows]
 
     recover_pending = recover

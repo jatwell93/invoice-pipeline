@@ -9,6 +9,7 @@ dependencies = ["pdf-inspector", "openpyxl>=3.1"]
 
 [project.scripts]
 invoice-extract = "pipeline.extract:main"
+invoice-ingest = "pipeline.ingest:main"
 
 [tool.setuptools.packages.find]
 include = ["pipeline*"]
