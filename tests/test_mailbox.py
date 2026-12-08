@@ -237,6 +237,26 @@ def test_list_eof_is_mailbox_list_failed(monkeypatch):
     assert raised.value.category == "mailbox_list_failed"
 
 
+
+def test_fetch_accepts_body_before_uid_and_internaldate(monkeypatch):
+    """RFC 3501 allows any FETCH item order; imaplib may leave UID after the literal."""
+
+    class BodyFirst(ScriptedServer):
+        def _reply_fetch(self, socket, requested):
+            raw = self.messages[requested]
+            socket.queue(b"* 1 FETCH (BODY[] {%d}\r\n" % len(raw))
+            socket.queue(raw)
+            socket.queue(
+                b' UID %d INTERNALDATE "03-Dec-2026 10:00:00 +1100")\r\n' % requested
+            )
+
+    server = BodyFirst(messages={101: RAW})
+    mailbox = open_selected(monkeypatch, server)
+    assert mailbox.fetch([101]) == [
+        FetchedMessage(101, "03-Dec-2026 10:00:00 +1100", RAW)
+    ]
+
+
 def test_invalid_internaldate_is_response_invalid(monkeypatch):
     class BadDate(ScriptedServer):
         def _reply_fetch(self, socket, requested):

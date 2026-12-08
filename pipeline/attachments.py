@@ -68,18 +68,26 @@ def scan_message(raw: bytes) -> AttachmentScan:
 
 
 def sender_address(message: EmailMessage) -> str | None:
-    header = message["From"]
-    if header is None:
+    try:
+        header = message["From"]
+        if header is None:
+            return None
+        addresses = getattr(header, "addresses", ())
+        if not addresses:
+            return None
+        return addresses[0].addr_spec.lower()
+    except Exception as exc:
+        LOGGER.warning("sender address parse failed error_type=%s", type(exc).__name__)
         return None
-    addresses = getattr(header, "addresses", ())
-    if not addresses:
-        return None
-    return addresses[0].addr_spec.lower()
 
 
 def header_message_id(message: EmailMessage) -> str | None:
-    header = message["Message-ID"]
-    return None if header is None else str(header)
+    try:
+        header = message["Message-ID"]
+        return None if header is None else str(header)
+    except Exception as exc:
+        LOGGER.warning("message-id parse failed error_type=%s", type(exc).__name__)
+        return None
 
 
 def _suffix(part: EmailMessage | MIMEPart) -> str | None:

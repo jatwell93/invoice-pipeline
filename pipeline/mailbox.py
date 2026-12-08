@@ -288,10 +288,19 @@ class ImapMailbox:
         if typ != "OK":
             raise MailboxError("fetch_failed") from None
         messages: list[FetchedMessage] = []
-        for item in dat or []:
-            if not isinstance(item, tuple):
+        items = list(dat or [])
+        index = 0
+        while index < len(items):
+            item = items[index]
+            index += 1
+            if not isinstance(item, tuple) or len(item) < 2:
                 continue
             line, raw = item[0], item[1]
+            # Absorb trailing FETCH metadata that imaplib leaves after a mid-response
+            # literal when BODY[] precedes UID/INTERNALDATE (RFC 3501 item order).
+            while index < len(items) and isinstance(items[index], (bytes, bytearray)):
+                line = bytes(line) + bytes(items[index])
+                index += 1
             match = _UID_TOKEN.search(line)
             if match is None:
                 raise MailboxError("response_invalid") from None

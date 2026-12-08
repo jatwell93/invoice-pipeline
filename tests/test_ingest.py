@@ -1264,6 +1264,21 @@ CONTENT_SENTINELS = (
 CANARY_DISPLAY = "Canary Display 7f3a"
 
 
+
+def test_poll_survives_deeply_nested_from_header(configured_poll: IngestConfig) -> None:
+    """Hostile nested From comments must not abort poll or leave the UID pending forever."""
+    from tests.test_attachments import _hostile_from_raw
+
+    report = _poll(configured_poll, FakeMailbox({101: _hostile_from_raw()}))
+    assert report.status == "completed"
+    assert report.exceptions == 0
+    rows = _rows(
+        configured_poll,
+        "SELECT from_address, header_message_id FROM IngestMessages WHERE uid = 101",
+    )
+    assert rows == [(None, "<ok@example.invalid>")]
+
+
 def write_cli_config(directory: Path, **overrides: Any) -> tuple[Path, IngestConfig]:
     """Write a valid JSON config and its matching in-memory config for seeding."""
     directory.mkdir(parents=True, exist_ok=True)

@@ -183,6 +183,48 @@ def test_sender_and_message_id_headers():
     assert header_message_id(bare.message) is None
 
 
+
+def _hostile_from_raw(*, depth: int = 500) -> bytes:
+    """Craft From with deeply nested comment parentheses; scan stays lazy."""
+    nested = b"(" * depth + b"x" + b")" * depth
+    b64 = base64.b64encode(PDF_BYTES)
+    return (
+        b"From: " + nested + b" billing@synthetic-supplier.example.invalid\r\n"
+        b"Message-ID: <ok@example.invalid>\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+        b"--b\r\n"
+        b"Content-Type: application/pdf\r\n"
+        b"Content-Disposition: attachment; filename=synthetic.pdf\r\n"
+        b"Content-Transfer-Encoding: base64\r\n\r\n"
+        + b64
+        + b"\r\n--b--\r\n"
+    )
+
+
+def test_deeply_nested_from_comment_does_not_raise():
+    scan = scan_message(_hostile_from_raw())
+    assert scan.malformed is False
+    assert len(scan.items) == 1
+    assert scan.message is not None
+    # Lazy policy.default parsing must not escape as RecursionError.
+    assert sender_address(scan.message) is None
+    assert header_message_id(scan.message) == "<ok@example.invalid>"
+
+
+def test_deeply_nested_message_id_comment_does_not_raise():
+    nested = "(" * 500 + "x" + ")" * 500
+    raw = (
+        "From: billing@synthetic-supplier.example.invalid\r\n"
+        f"Message-ID: {nested} <ok@example.invalid>\r\n"
+        "\r\n"
+        "body\r\n"
+    ).encode()
+    scan = scan_message(raw)
+    assert scan.message is not None
+    assert header_message_id(scan.message) is None
+
+
 def test_container_nesting_is_bounded():
     scan = scan_message(nested_multipart(12))
     assert scan.malformed is True
