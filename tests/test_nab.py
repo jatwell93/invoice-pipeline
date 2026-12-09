@@ -68,3 +68,33 @@ def test_parse_assumed_format_refuses_unreadable_files(data: bytes, category: st
         parse_csv(data)
     assert str(exc.value) == category
     assert exc.value.__suppress_context__ or exc.value.__context__ is None
+
+
+def test_parse_assumed_format_accepts_header_only_and_signed_zero() -> None:
+    # Reject a parser that errors on empty data sections or rejects -0.00 as invalid.
+    assert parse_csv(HEADER) == []
+    assert parse_csv(HEADER + b"01/12/2026,-0.00,SYNTHETIC-ZERO,Transfer\n") == [
+        BankRow("2026-12-01", 0, "SYNTHETIC-ZERO", "transfer"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("row", "category"),
+    [
+        (b"01/12/2026,-1,REF,Transfer,extra", "bank_invalid_row"),
+        (b"", "bank_invalid_row"),
+        (b"01/12/2026,12.,REF,Transfer", "bank_invalid_amount"),
+        (b"01/12/2026,.50,REF,Transfer", "bank_invalid_amount"),
+        (b"01/12/2026, -1.00,REF,Transfer", "bank_invalid_amount"),
+        (b'01/12/2026,"1,000.00",REF,Transfer', "bank_invalid_amount"),
+    ],
+)
+def test_parse_assumed_format_rejects_extra_columns_blank_lines_and_loose_amounts(
+    row: bytes, category: str,
+) -> None:
+    # Reject a parser that only checks len(row) < width, skips blank lines, or accepts loose Decimal amounts.
+    valid = b"01/12/2026,-1.00,REF,Transfer\n"
+    assert parse_csv(HEADER + row + b"\n" + valid) == [
+        category,
+        BankRow("2026-12-01", -100, "REF", "transfer"),
+    ]

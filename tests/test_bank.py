@@ -257,3 +257,151 @@ def test_exact_matches_on_separate_connections_cannot_spend_the_same_balance(ope
     with open_ledger() as ledger:
         assert allocations(ledger) == {invoice: 12345}
         assert len(ledger.table_rows("PaymentAllocations")) == 1
+
+
+@pytest.mark.parametrize("selection", [[], ["missing-invoice"], "missing-invoice", [None, "missing"]])
+def test_selection_invalid_shape_is_visible_and_replay_safe(open_ledger, selection):
+    # Reject a caller that silently coerces malformed selections or forgets replay protection.
+    with open_ledger() as ledger:
+        imported = import_transfer(ledger, amount="-100.00", reference="COMBO")
+        first = allocate_selected(ledger, imported.transaction_id, selection)
+        assert first.status == "bank_selection_invalid"
+        original_exceptions = [dict(row) for row in ledger.table_rows("Exceptions")]
+    with open_ledger() as ledger:
+        assert allocate_selected(ledger, imported.transaction_id, selection) == first
+        assert [dict(row) for row in ledger.table_rows("Exceptions")] == original_exceptions
+        assert allocations(ledger) == {}
+
+
+def test_selection_unknown_transaction_is_visible_and_replay_safe(open_ledger):
+    # Reject an implementation that fabricates a payment or duplicates missing-ID exceptions.
+    with open_ledger() as ledger:
+        outcome = allocate_selected(ledger, "synthetic-missing-transaction", ["one", "two"])
+        assert outcome.status == "bank_transaction_missing"
+        [exception] = ledger.table_rows("Exceptions")
+        original_id = exception["id"]
+        assert exception["state"] == "open"
+    with open_ledger() as ledger:
+        assert allocate_selected(ledger, "synthetic-missing-transaction", ["one", "two"]) == outcome
+        assert [row["id"] for row in ledger.table_rows("Exceptions")] == [original_id]
+        assert ledger.table_rows("Payments") == []
+        assert allocations(ledger) == {}
+
+
+@pytest.mark.parametrize("changes", [{"review_state": "unconfirmed"}, {"currency": "USD"}])
+def test_selection_rejects_ineligible_invoice_without_partial_write(open_ledger, changes):
+    # Reject a selector that skips eligibility checks after accepting the first invoice.
+    with open_ledger() as ledger:
+        first = add_invoice(ledger, "COMBO-1", 4000)
+        second = add_invoice(ledger, "COMBO-2", 6000, **changes)
+        imported = import_transfer(ledger, amount="-100.00", reference="COMBO")
+        outcome = allocate_selected(ledger, imported.transaction_id, [first, second])
+        assert outcome.status == "bank_selection_ineligible"
+    with open_ledger() as ledger:
+        assert allocations(ledger) == {}
+        assert any(
+            row["category"] == "bank_selection_ineligible" and row["state"] == "open"
+            for row in ledger.table_rows("Exceptions")
+        )
+
+
+@pytest.mark.parametrize(
+    ("amount", "mode", "expected"),
+    [
+        ("-123.45", "Direct Debit", "bank_direct_debit"),
+        ("-123.45", "Statement Total", "bank_statement_total"),
+        ("-123.45", "Reversal", "bank_reversal"),
+        ("123.45", "Transfer", "bank_incoming"),
+        ("0.00", "Transfer", "bank_zero_amount"),
+    ],
+)
+def test_unsupported_rows_with_matching_reference_never_match_or_select(
+    open_ledger, amount, mode, expected,
+):
+    # Reject matching before mode/direction filtering or allowing selection on unsupported rows.
+    with open_ledger() as ledger:
+        first = add_invoice(ledger, "INV-100", 12345)
+        second = add_invoice(ledger, "INV-101", 100)
+        csv_bytes = f"Date,Amount,Reference,Type\n15/01/2026,{amount},INV-100,{mode}\n".encode()
+        [outcome] = import_nab_csv(ledger, csv_bytes, account_alias="account-a", entity_id="store-a")
+        assert outcome.status == expected
+        assert allocate_selected(ledger, outcome.transaction_id, [first, second]).status == expected
+    with open_ledger() as ledger:
+        assert ledger.table_rows("Payments") == []
+        assert allocations(ledger) == {}
+        [exception] = ledger.table_rows("Exceptions")
+        assert exception["category"] == expected
+        assert exception["state"] == "open"
+
+
+def test_credit_note_and_duplicate_suspected_invoices_are_ineligible(open_ledger):
+    # Reject a matcher/selector that ignores document_type='invoice' or duplicate_suspected normalization.
+    with open_ledger() as ledger:
+        first = add_invoice(ledger, "COMBO-1", 4000)
+        dup = add_invoice(ledger, "INV-DUP", 6000, review_state="duplicate_suspected")
+        credit_fields = {
+            "entity": "store-a",
+            "entity_id": "store-a",
+            "supplier": "supplier-a",
+            "supplier_id": "supplier-a",
+            "invoice_number": "CN-100",
+            "ref_invoice": "COMBO-1",
+            "invoice_date": date(2026, 1, 1),
+            "ex_gst": Decimal("-60.00"),
+            "gst": Decimal(0),
+            "inc_gst": Decimal("-60.00"),
+            "currency": "AUD",
+        }
+        credit_res = ledger.process(ExtractionResult(True, "credit_note", credit_fields, {}), b"cn-100")
+        assert credit_res.state == "ledgered"
+        credit_id = ledger.connection.execute(
+            "SELECT id FROM Invoices WHERE document_id = ?", (credit_res.document_id,)
+        ).fetchone()["id"]
+
+        assert import_transfer(ledger, reference="INV-DUP", amount="-60.00").status == "bank_unmatched"
+        assert import_transfer(ledger, reference="CN-100", amount="-60.00").status == "bank_unmatched"
+        combo = import_transfer(ledger, reference="COMBO", amount="-100.00")
+        assert allocate_selected(ledger, combo.transaction_id, [first, dup]).status == "bank_selection_ineligible"
+        assert allocate_selected(ledger, combo.transaction_id, [first, credit_id]).status == "bank_selection_ineligible"
+    with open_ledger() as ledger:
+        assert allocations(ledger) == {}
+
+
+def test_selection_conflicts_against_exact_matched_transfer_and_preserves_allocation(open_ledger):
+    # Reject a selector that alters an exact-matched payment or accepts a 1-invoice exact match as selection replay.
+    with open_ledger() as ledger:
+        first = add_invoice(ledger, "INV-100", 12345)
+        other = add_invoice(ledger, "INV-101", 5000)
+        matched = import_transfer(ledger, reference="INV-100", amount="-123.45")
+        assert matched.status == "allocated"
+        assert allocate_selected(ledger, matched.transaction_id, [first]).status == "bank_selection_conflict"
+        assert allocate_selected(ledger, matched.transaction_id, [first, other]).status == "bank_selection_conflict"
+    with open_ledger() as ledger:
+        assert allocations(ledger) == {first: 12345}
+        [exception] = ledger.table_rows("Exceptions")
+        assert exception["category"] == "bank_selection_conflict"
+        assert exception["state"] == "open"
+
+
+def test_selection_resolves_prior_selection_failure_and_mode_conflict_keeps_allocations(open_ledger):
+    # Reject settlement that leaves prior :selection:* exceptions open, or mode conflict that wipes allocations.
+    with open_ledger() as ledger:
+        first = add_invoice(ledger, "COMBO-1", 4000)
+        second = add_invoice(ledger, "COMBO-2", 6000)
+        short = add_invoice(ledger, "COMBO-3", 5000)
+        imported = import_transfer(ledger, reference="COMBO", amount="-100.00")
+        assert allocate_selected(ledger, imported.transaction_id, [first, short]).status == "bank_selection_amount_mismatch"
+        assert len(ledger.table_rows("Exceptions")) == 2
+
+        assert allocate_selected(ledger, imported.transaction_id, [first, second]).status == "allocated"
+        assert all(row["state"] == "resolved" for row in ledger.table_rows("Exceptions"))
+
+        conflicting_csv = b"Date,Amount,Reference,Type\n15/01/2026,-100.00,COMBO,Direct Debit\n"
+        [conflict] = import_nab_csv(ledger, conflicting_csv, account_alias="account-a", entity_id="store-a")
+        assert conflict.status == "bank_mode_conflict"
+    with open_ledger() as ledger:
+        assert allocations(ledger) == {first: 4000, second: 6000}
+        assert any(
+            row["category"] == "bank_mode_conflict" and row["state"] == "open"
+            for row in ledger.table_rows("Exceptions")
+        )

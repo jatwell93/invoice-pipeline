@@ -118,3 +118,41 @@ def test_transaction_boundary_on_caller_connection(tmp_path):
         assert connection.execute("SELECT COUNT(*) FROM BankAccounts").fetchone()[0] == 1
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize(
+    ("account", "entity", "expected"),
+    [
+        ("", "test-entity", "bank_account_required"),
+        ("   ", "test-entity", "bank_account_required"),
+        ("test-account", "", "bank_entity_required"),
+        ("test-account", "   ", "bank_entity_required"),
+    ],
+)
+def test_import_rejects_blank_account_or_entity_before_writes(tmp_path, account, entity, expected):
+    # Reject an importer that skips context validation or writes blank BankAccounts bindings.
+    ledger = Ledger(archive=tmp_path)
+    with pytest.raises(ValueError, match=expected):
+        import_nab_csv(ledger, HEADER + TRANSFER, account_alias=account, entity_id=entity)
+    assert ledger.connection.execute("SELECT COUNT(*) FROM BankAccounts").fetchone()[0] == 0
+    assert ledger.table_rows("Payments") == []
+    assert ledger.table_rows("Exceptions") == []
+
+
+def test_import_header_only_and_empty_reference_occurrences(tmp_path):
+    # Reject an importer that fails on header-only files or collapses empty-reference occurrences.
+    ledger = Ledger(archive=tmp_path)
+    assert submit(ledger, HEADER) == []
+    assert ledger.table_rows("Payments") == []
+    assert ledger.table_rows("Exceptions") == []
+
+    blank_refs = HEADER + b"01/12/2026,-5.00,,Transfer\n01/12/2026,-5.00,,Transfer\n"
+    outcomes = submit(ledger, blank_refs)
+    assert [o.status for o in outcomes] == ["bank_unmatched", "bank_unmatched"]
+    assert outcomes[0].transaction_id != outcomes[1].transaction_id
+    assert [row["occurrence"] for row in ledger.connection.execute(
+        "SELECT occurrence FROM BankTransactions ORDER BY rowid"
+    )] == [1, 2]
+    before = snapshot(ledger)
+    assert submit(ledger, blank_refs) == outcomes
+    assert snapshot(ledger) == before
