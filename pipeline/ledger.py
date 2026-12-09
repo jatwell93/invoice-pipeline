@@ -196,6 +196,23 @@ CREATE TABLE IF NOT EXISTS PaymentAllocations (
     created_at TEXT NOT NULL,
     UNIQUE(payment_id, invoice_id)
 );
+CREATE TABLE IF NOT EXISTS BankAccounts (
+    account_alias TEXT PRIMARY KEY,
+    entity_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS BankTransactions (
+    id TEXT PRIMARY KEY,
+    account_alias TEXT NOT NULL REFERENCES BankAccounts(account_alias),
+    posted_date TEXT NOT NULL,
+    signed_cents INTEGER NOT NULL,
+    reference TEXT NOT NULL,
+    occurrence INTEGER NOT NULL CHECK (occurrence >= 1),
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    mode_conflict INTEGER NOT NULL DEFAULT 0,
+    payment_id TEXT UNIQUE REFERENCES Payments(id),
+    UNIQUE(account_alias, posted_date, signed_cents, reference, occurrence)
+);
 CREATE TABLE IF NOT EXISTS Exceptions (
     id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL UNIQUE REFERENCES Processing(document_id),
@@ -973,6 +990,7 @@ class Ledger:
         content_hash: str | None = None,
         archive_reference: str | None = None,
         payment_state: str = "unpaid",
+        commit: bool = True,
     ) -> str:
         if amount_cents is not None:
             if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
@@ -982,7 +1000,7 @@ class Ledger:
             cents = _cents(amount, required=True)
         payment_id = str(uuid.uuid4())
         timestamp = _now()
-        with self.connection:
+        with (self.connection if commit else nullcontext()):
             self.connection.execute(
                 """INSERT INTO Payments(id, payment_identity, amount_cents, payment_date,
                    reference, source_identity, content_hash, archive_reference,
@@ -1042,6 +1060,7 @@ class Ledger:
         amount: Any = None,
         *,
         amount_cents: int | None = None,
+        commit: bool = True,
     ) -> str:
         if amount_cents is not None:
             if isinstance(amount_cents, bool) or not isinstance(amount_cents, int):
@@ -1050,7 +1069,7 @@ class Ledger:
         else:
             cents = _cents(amount, required=True)
         allocation_id = str(uuid.uuid4())
-        with self.connection:
+        with (self.connection if commit else nullcontext()):
             self.connection.execute(
                 "INSERT INTO PaymentAllocations(id, payment_id, invoice_id, amount_cents, created_at) VALUES (?, ?, ?, ?, ?)",
                 (allocation_id, payment_id, invoice_id, cents, _now()),
