@@ -2,39 +2,45 @@
 
 Read [`CLAUDE.md`](CLAUDE.md) and [`PLAN.md`](PLAN.md) first — privacy rules (`~/invoice-private/` never read/listed; `python3 scripts/leak_scan.py` before fixtures/commits), `needs-user` (`NU-1..NU-16`), and the **Software Factory Trial Context** in `CLAUDE.md` apply to every session.
 
-## Active harness: oh-my-openagent
+## Active harness: QualityLayer
 
-Operator runs OmO as `devagent`: `/ulw-plan` → `/ulw-execute`. Cursor coaches only; the harness owns plan/review/implement. Do **not** invent a Fusion board, mission cards, or digraph mid-task.
+Operator runs QualityLayer as `devagent` (CLI / `qualitylayer app` + Codex). Cursor coaches only. Two human approvals: **Plan** and **Verify**. Human merges the PR. Do **not** invent a Fusion board, mission cards, or digraph mid-task.
 
-### Current slice: Step 4 IMAP ingest
+### Current slice: Step 5 `bank` (PLAN.md §8)
 
-- **Approved plan (Stage 1–2 artifact for this run):** [`.omo/plans/step-4-ingest.md`](.omo/plans/step-4-ingest.md)
-- **Plan-reviewer receipt:** [`.omo/drafts/step-4-ingest.md`](.omo/drafts/step-4-ingest.md)
-- Build on the committed Steps 1–3 path (`pipeline/` extract + ledger). Do **not** re-litigate those steps.
-
-**In scope (this plan only):**
-
-- Read-only IMAP → ledger ingest: config + secrets loading, TLS-verified mailbox client, attachment walk (incl. forward-as-attachment), crash-safe poll core with cursor/counts, recovery, and `invoice-ingest` CLI (`invoice-ingest --config <file.json>`).
-- Four additive ingest tables + two ledger methods; watched-folder `invoice-extract` path and existing tests stay green.
-- Deterministic offline tests only (fake mailbox / scripted IMAP, injected clock/faults, synthetic bytes). **No network in tests.**
-
-**Out of scope (this run):**
-
-- systemd timer, digest, schedule (Step 9); PAID-evidence / sender auth (Step 7); vendor matching, OCR, LLM, pack/rule changes; statement/Fred/`views.py` changes; mailbox mutation / IMAP IDLE; Spam/Trash; ZIP/TNEF/`.msg`; new third-party deps; real docs/credentials in tests or git.
-- **First live mailbox poll** is owner-run only (NU-10 activation gate). The agent never runs it and never reads `~/invoice-private/`.
-
-**N1 (executor):** when writing `FakeMailbox` tests, keep the default folder the literal `[Gmail]/All Mail` (plan todo 6).
+- Build on the committed Steps 1–4 path (`pipeline/` extract + ledger + statements + ingest). Do **not** re-litigate those steps.
+- **In scope (this run only):**
+  - Minimal **NAB CSV** import into the ledger.
+  - Transaction identity: account + posted date + amount + bank reference + per-file occurrence number (re-import adds nothing).
+  - Exact **per-invoice** amount/reference matching.
+  - Selected **multi-invoice** allocation.
+  - Ambiguous / unmatched / unsupported modes → **Exceptions** (no silent reallocations).
+  - Deterministic tests with **synthetic CSV bytes** (or NU-16 owner-approved redacted fixture after redact → `leak_scan` → eye-check).
+- **Out of scope (this run):**
+  - Pay-run generator (Step 6), PAID-email evidence (Step 7), OCR (Step 8), ops/systemd (Step 9).
+  - Live NAB downloads, live bank APIs, reading `~/invoice-private/`, live IMAP (NU-10 owner-only).
+  - Direct-debit / statement-total / reversal modes beyond parking as exceptions.
+  - Replacing or rewriting ingest/mailbox modules unless a bank touch truly requires a tiny additive hook.
 
 ### Verification / ship
 
-Agent-run gates from repo root (see plan): `pytest -q`, `ruff check .`, `ubs -q .` (Critical 0; exit 2 tooling OK when the output documents it), `git diff --check`. Commit is **operator-only** on the trial branch; no push/merge unless the operator uses an explicit `--make-pr` delivery path.
+Agent-run gates from repo root:
+
+- `pytest -q`
+- `ruff check .`
+- `UBS_ALLOW_PARTIAL=1 ubs -q .` (Critical **0**; exit 2 tooling/partial OK when the output documents it)
+- `git diff --check`
+
+Before claiming done: non-empty **product** diff under `pipeline/` + `tests/` (not AGENTS-only). Do **not** commit harness dirs (`.qualitylayer/`, `.omo/`, `.fusion/`, `.codeaf/`, `.scratch/`, task `agents/` evidence trees). Prefer `.git/info/exclude` / `.ubsignore` over product commits for those paths.
+
+Pull request: open for human review; **human merges**. No auto-merge / Autonomous landing for this trial.
 
 ### Token hygiene
 
-Prefer rtk-wrapped `ls` / `grep` / `find`. Avoid dumping large files; read plan sections as needed (do not paste the whole plan into context).
+Prefer `rtk`-wrapped `ls` / `rg` / `find` / bulky test output. Avoid dumping large files; read PLAN.md §4 bank matching + §8 item 5 as needed.
 
 ## Other harnesses (not active)
 
-CodeAF (Teams Planner/Reviewer/Implementer) and Fabro were earlier trial harnesses for this repo. They are **not** active for Step 4. Do not read or follow `.fabro/` or `tooling/fabro-skills/` unless the operator explicitly asks. Prefer `PLAN.md`, `CLAUDE.md`, this file, `pipeline/`, `scripts/`, and `.omo/plans/step-4-ingest.md`.
+CodeAF, Fabro, and oh-my-openagent were earlier trial harnesses for this repo. They are **not** active for Step 5. Do not read or follow `.fabro/`, `tooling/fabro-skills/`, or `.omo/plans/` unless the operator explicitly asks. Prefer `PLAN.md`, `CLAUDE.md`, this file, `pipeline/`, `scripts/`, and `tests/`.
 
-Log OmO trial notes in `../software-factory/trials/oh-my-openagent.md` (operator/Cursor may also update that file).
+Log the trial in `/home/ja/projects/software-factory/trials/qualitylayer.md`.
