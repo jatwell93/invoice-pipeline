@@ -4,23 +4,28 @@ Read [`CLAUDE.md`](CLAUDE.md) and [`PLAN.md`](PLAN.md) first — privacy rules (
 
 ## Active harness: QualityLayer
 
-Operator runs QualityLayer as `devagent` (CLI / `qualitylayer app` + Codex). Cursor coaches only. Two human approvals: **Plan** and **Verify**. Human merges the PR. Do **not** invent a Fusion board, mission cards, or digraph mid-task.
+Operator runs QualityLayer as `devagent` (CLI / `qualitylayer app`). Cursor coaches only. Two human approvals: **Plan** and **Verify**. Human merges the PR. Do **not** invent a Fusion board, mission cards, or digraph mid-task.
 
-### Current slice: Step 5 `bank` (PLAN.md §8)
+### Current slice: Step 6 `payrun` (PLAN.md §8)
 
-- Build on the committed Steps 1–4 path (`pipeline/` extract + ledger + statements + ingest). Do **not** re-litigate those steps.
+- Build on committed Steps 1–5 (`pipeline/` extract, ledger, statements, ingest, bank matching). Do not rewrite them. Make only tiny additive changes where payrun truly needs one.
 - **In scope (this run only):**
-  - Minimal **NAB CSV** import into the ledger.
-  - Transaction identity: account + posted date + amount + bank reference + per-file occurrence number (re-import adds nothing).
-  - Exact **per-invoice** amount/reference matching.
-  - Selected **multi-invoice** allocation.
-  - Ambiguous / unmatched / unsupported modes → **Exceptions** (no silent reallocations).
-  - Deterministic tests with **synthetic CSV bytes** (or NU-16 owner-approved redacted fixture after redact → `leak_scan` → eye-check).
+  - Monthly pay-run generator per entity, Dext-style sheet, with an `output_dir` parameter (tests use temp paths).
+  - Per-supplier payment terms. Default EOM+30; net30 and net14 overrides. Add the smallest possible terms field.
+  - Recommend an invoice only if outstanding cents > 0 and it is not Low confidence, unconfirmed, duplicate-suspected, disputed or owner-evidenced-paid. Medium is recommended, shown with Band and Why. Missing confidence is treated as Low.
+  - Window: due on or before the last day of the run month plus `grace_days` (default 3), plus all overdue.
+  - Amount: full outstanding integer cents.
+  - "Check first" and "paid awaiting bank" sections per PLAN §4.
+  - Immutable run ID. A re-run keeps the same ID only while the latest run is open; otherwise it gets a new ID.
+  - Stale-import rejection.
+  - Owner Y/N + notes import that never overwrites owner edits.
+  - Boundary tests: EOM+30 across February, net14 near the window edge, `grace_days` in and out, overdue, stale-ID import, owner Y/N preserved on regenerate.
 - **Out of scope (this run):**
-  - Pay-run generator (Step 6), PAID-email evidence (Step 7), OCR (Step 8), ops/systemd (Step 9).
-  - Live NAB downloads, live bank APIs, reading `~/invoice-private/`, live IMAP (NU-10 owner-only).
-  - Direct-debit / statement-total / reversal modes beyond parking as exceptions.
-  - Replacing or rewriting ingest/mailbox modules unless a bank touch truly requires a tiny additive hook.
+  - PAID-email evidence (Step 7), OCR (Step 8), ops/systemd (Step 9).
+  - Part payments, discounts, credit-note netting.
+  - Live IMAP/NAB, reading `~/invoice-private/`, any private paths.
+  - Replacing or rewriting ingest, mailbox or bank modules.
+- **Done means:** `pytest -q`; `ruff check .`; `UBS_ALLOW_PARTIAL=1 ubs -q .` (Critical 0); `git diff --check`; non-empty product under `pipeline/` + `tests/`. Human merge is not part of the agent run.
 
 ### Verification / ship
 
