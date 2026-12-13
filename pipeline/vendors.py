@@ -10,6 +10,7 @@ from .entities import find_abn, valid_abn
 
 SCHEMA_VERSION = 1
 REQUIRED_FIELDS = {"invoice_number", "invoice_date", "ex_gst", "gst", "inc_gst"}
+PAYMENT_TERMS = ("eom30", "net30", "net14")
 
 
 def validate_pack(pack: dict[str, Any]) -> dict[str, Any]:
@@ -36,7 +37,16 @@ def validate_pack(pack: dict[str, Any]) -> dict[str, Any]:
             re.compile(regex)
         except re.error as exc:
             raise ValueError(f"vendor_pack_invalid_regex:{field_name}") from exc
+    payment_terms(pack)
     return pack
+
+
+def payment_terms(pack: dict[str, Any]) -> str:
+    """Return the supplier's agreed terms: 30 days after month end unless set."""
+    terms = pack.get("payment_terms", PAYMENT_TERMS[0])
+    if terms not in PAYMENT_TERMS:
+        raise ValueError("vendor_pack_invalid_payment_terms")
+    return terms
 
 
 def load_packs(directory: str | Path | None = None) -> list[dict[str, Any]]:
