@@ -8,7 +8,7 @@ import re
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Any
@@ -103,6 +103,8 @@ def generate_payrun(
     """Write a new workbook. An open run of the same month keeps its ID."""
     if not isinstance(entity_id, str) or not entity_id.strip():
         raise ValueError("payrun_entity_required")
+    if isinstance(run_date, datetime):
+        run_date = run_date.date()
     last_due = window_end(run_date, grace_days)
     terms = {pack["id"]: payment_terms(pack) for pack in (load_packs() if packs is None else packs)}
     folder = Path(output_dir)

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import re
+import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.cell import Cell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -34,7 +35,7 @@ FINISHED_LABEL = "Run finished? (Y)"
 # Heading and column width. The last column is hidden and holds the invoice ID.
 COLUMNS = {
     "Invoice": 24, "Invoice date": 14, "Due date": 21, "Printed due": 14, "All unpaid": 18,
-    "Last month's unpaid": 20,"Recommended": 14, "Confidence": 16, "Why": 44, "Statement": 28,
+    "Last month's unpaid": 20, "Recommended": 14, "Confidence": 16, "Why": 44, "Statement": 28,
     "Y/N": 7, "Last answer": 14, "Notes": 36, "Line ID": 38,
 }
 COLUMN = {name: number for number, name in enumerate(COLUMNS, start=1)}
@@ -44,6 +45,12 @@ BLOCKS = (
     ("PAID, AWAITING BANK", (AWAITING_BANK,)),
 )
 TERMS_LABEL = {"eom30": "EOM+30", "net30": "net30", "net14": "net14"}
+# A returned workbook is a file from outside: bound it before parsing it.
+MAX_FILE_BYTES = 10 * 1024 * 1024
+MAX_UNPACKED_BYTES = 50 * 1024 * 1024
+MAX_ROWS = 1_048_576
+
+_ANSWERS = {"": None, "Y": "Y", "YES": "Y", "N": "N", "NO": "N"}
 
 _BOLD = Font(bold=True)
 _GREY = PatternFill("solid", fgColor="D9D9D9")
@@ -251,3 +258,112 @@ def render(content: PayRunSheet) -> bytes:
     stream = io.BytesIO()
     book.save(stream)
     return stream.getvalue()
+
+
+class Unreadable(ValueError):
+    """The file is not a pay-run workbook this version can read."""
+
+
+class InvalidAnswer(ValueError):
+    """A Y/N, note or "Run finished?" cell holds something else."""
+
+
+@dataclass(frozen=True)
+class ReturnedRow:
+    """One row below the headings, exactly as the owner left it."""
+
+    number: int
+    line_id: str
+    invoice_number: str
+    answer: Any
+    notes: Any
+
+
+@dataclass(frozen=True)
+class ReturnedSheet:
+    finished: Any
+    finished_row: int
+    rows: list[ReturnedRow]
+
+
+def open_workbook(data: bytes) -> Workbook:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            unpacked = sum(item.file_size for item in archive.infolist())
+        if len(data) > MAX_FILE_BYTES or unpacked > MAX_UNPACKED_BYTES:
+            raise Unreadable
+        return load_workbook(io.BytesIO(data), read_only=True)
+    except Exception as exc:
+        # Whatever a damaged file breaks in the parser, the answer is the same.
+        raise Unreadable from exc
+
+
+def read_identity(book: Workbook) -> tuple[Any, Any, Any]:
+    """Return the hidden run ID, revision and layout, or None for each."""
+    if IDENTITY_SHEET not in book.sheetnames:
+        return None, None, None
+    try:
+        sheet = book[IDENTITY_SHEET]
+        sheet.reset_dimensions()
+        found = dict(sheet.iter_rows(max_row=3, max_col=2, values_only=True))
+    except Exception as exc:
+        raise Unreadable from exc
+    return found.get("run_id"), found.get("revision"), found.get("layout")
+
+
+def read_answers(book: Workbook, layout: Any) -> ReturnedSheet:
+    if layout != LAYOUT_VERSION or SHEET not in book.sheetnames:
+        raise Unreadable
+    try:
+        sheet = book[SHEET]
+        # The file's own size claim could hide rows from the reader.
+        sheet.reset_dimensions()
+        return _read_rows(sheet.iter_rows(max_col=len(COLUMNS), values_only=True))
+    except Exception as exc:
+        raise Unreadable from exc
+
+
+def _read_rows(source: Iterable[tuple[Any, ...]]) -> ReturnedSheet:
+    finished: tuple[Any, int] | None = None
+    headings_seen = False
+    rows = []
+    for number, cells in enumerate(source, start=1):
+        if number > MAX_ROWS:
+            raise Unreadable
+        if headings_seen:
+            if any(value is not None for value in cells):
+                rows.append(ReturnedRow(
+                    number=number,
+                    line_id=str(cells[COLUMN["Line ID"] - 1] or "").strip(),
+                    invoice_number=str(cells[COLUMN["Invoice"] - 1] or ""),
+                    answer=cells[COLUMN["Y/N"] - 1],
+                    notes=cells[COLUMN["Notes"] - 1],
+                ))
+        elif cells == tuple(COLUMNS):
+            headings_seen = True
+        elif FINISHED_LABEL in cells[:-1]:
+            finished = cells[cells.index(FINISHED_LABEL) + 1], number
+    if not headings_seen or finished is None:
+        raise Unreadable
+    return ReturnedSheet(*finished, rows)
+
+
+def parse_answer(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        answer = value.strip().upper()
+        if answer in _ANSWERS:
+            return _ANSWERS[answer]
+    raise InvalidAnswer
+
+
+def parse_notes(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime) and value.time() == time.min:
+        value = value.date()
+    if not isinstance(value, (str, int, float, date, time, timedelta)):
+        raise InvalidAnswer
+    text = printable(value).replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip() or None
