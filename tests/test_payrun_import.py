@@ -467,3 +467,47 @@ def test_a_sheet_without_invoices_can_still_be_finished(ledger, folder, tmp_path
     result = import_payrun(ledger, edit(empty.path, tmp_path / "done.xlsx", finished="Y"))
     assert (result.status, result.applied, result.finished) == ("imported", 0, True)
     assert run(ledger, folder).run_id != empty.run_id
+
+
+def test_a_new_month_first_imports_answers_typed_into_the_open_workbook(ledger, folder):
+    seed(ledger, "INV-1")
+    february = run(ledger, folder)
+    # The owner types straight into the issued file and never imports it.
+    edit(february.path, february.path, {"INV-1": "Y"}, notes={"INV-1": "paid by phone"})
+    march = run(ledger, folder, run_date=MAR)
+    assert decisions(ledger) == {"INV-1": ("Y", "paid by phone")}
+    assert shown(march.path, "INV-1") == (None, "Y (Feb 2027)", "paid by phone")
+    states = dict(ledger.connection.execute("SELECT id, state FROM PayRuns").fetchall())
+    assert states == {february.run_id: "superseded", march.run_id: "open"}
+
+
+@pytest.mark.parametrize("damage", ["missing", "unreadable"])
+def test_a_new_month_stops_when_the_open_workbook_cannot_be_imported(ledger, folder, damage):
+    seed(ledger, "INV-1")
+    february = run(ledger, folder)
+    if damage == "missing":
+        february.path.unlink()
+    else:
+        february.path.write_bytes(b"not a workbook")
+    files = sorted(folder.iterdir())
+    with pytest.raises(ValueError, match="^payrun_previous_not_imported$"):
+        run(ledger, folder, run_date=MAR)
+    assert sorted(folder.iterdir()) == files
+    assert [tuple(row) for row in ledger.connection.execute("SELECT id, state FROM PayRuns")] == [
+        (february.run_id, "open"),
+    ]
+    if damage == "unreadable":
+        assert open_reasons(ledger) == ["payrun_unreadable"]
+
+    march = run(ledger, folder, run_date=MAR, override=True)
+    states = dict(ledger.connection.execute("SELECT id, state FROM PayRuns").fetchall())
+    assert states == {february.run_id: "superseded", march.run_id: "open"}
+
+
+def test_an_issued_file_after_an_imported_copy_needs_no_import(ledger, folder, tmp_path):
+    seed(ledger, "INV-1")
+    february = run(ledger, folder)
+    import_payrun(ledger, edit(february.path, tmp_path / "copy.xlsx", {"INV-1": "N"}))
+    run(ledger, folder, run_date=MAR)
+    assert decisions(ledger) == {"INV-1": ("N", None)}
+    assert open_reasons(ledger) == []

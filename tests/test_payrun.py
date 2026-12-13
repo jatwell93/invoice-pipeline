@@ -175,12 +175,42 @@ def test_outstanding_ignores_owner_evidenced_and_disputed_money(ledger, tmp_path
     assert "HUGE" not in view.lines
 
 
-def test_credit_notes_and_unledgered_rows_stay_off_the_lines(ledger, tmp_path):
+def test_credit_notes_are_checked_first_and_unledgered_rows_stay_off(ledger, tmp_path):
     add_invoice(ledger, "CN-1", -5000, date(2027, 1, 15), kind="credit_note")
     held = add_invoice(ledger, "HELD", 5000, date(2027, 1, 15))
     ledger.connection.execute("UPDATE Invoices SET processing_state = 'exception' WHERE id = ?", (held,))
     ledger.connection.commit()
+    view = read_sheet(run(ledger, tmp_path / "out").path)
+    assert list(view.lines) == ["CN-1"]
+    credit = view.lines["CN-1"]
+    assert credit.block == "check_first"
+    assert credit.values["Why"] == "Credit note"
+    assert credit.values["All unpaid"] == dollars(-5000)
+    assert credit.values["Recommended"] is None
+    assert view.info["Check first subtotal"] == dollars(-5000)
+
+
+def test_a_fully_applied_credit_note_is_left_off(ledger, tmp_path):
+    credit = add_invoice(ledger, "CN-1", -5000, date(2027, 1, 15), kind="credit_note")
+    add_payment(ledger, credit, -5000, "bank-confirmed")
     assert read_sheet(run(ledger, tmp_path / "out").path).lines == {}
+
+
+def test_newest_statement_amount_mismatch_goes_to_check_first(ledger, tmp_path):
+    add_invoice(ledger, "INV-1", 1000, date(2027, 1, 15))
+    add_invoice(ledger, "INV-2", 2000, date(2027, 1, 15))
+    add_statement(ledger, [("INV-1", 1200, "debit"), ("INV-2", 2000, "debit")], dated=date(2027, 2, 5))
+    view = read_sheet(run(ledger, tmp_path / "out").path)
+    assert view.lines["INV-1"].block == "check_first"
+    assert view.lines["INV-1"].values["Why"] == "Statement amount differs"
+    assert recommended(view) == {"INV-2"}
+
+    # Another supplier's statement with the same reference changes nothing here.
+    add_statement(ledger, [("INV-1", 1000, "debit")], supplier="beta", dated=date(2027, 2, 9))
+    assert read_sheet(run(ledger, tmp_path / "out").path).lines["INV-1"].block == "check_first"
+    # A newer statement from the same supplier with the right amount clears it.
+    add_statement(ledger, [("INV-1", 1000, "debit"), ("INV-2", 2000, "debit")], dated=date(2027, 2, 9))
+    assert recommended(read_sheet(run(ledger, tmp_path / "out").path)) == {"INV-1", "INV-2"}
 
 
 def test_newest_statement_decides_the_duplicate_flag(ledger, tmp_path):

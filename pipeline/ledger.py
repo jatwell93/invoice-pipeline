@@ -312,6 +312,7 @@ CREATE TABLE IF NOT EXISTS PayRunRevisions (
     grace_days INTEGER NOT NULL,
     window_end TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    workbook_path TEXT,
     PRIMARY KEY (run_id, revision)
 );
 CREATE TABLE IF NOT EXISTS PayRunLines (

@@ -89,6 +89,26 @@ def _statement_flags(connection: Connection, entity_id: str) -> dict[str, str]:
     return {row["invoice_id"]: row["flag"] for row in rows}
 
 
+def _amount_mismatches(connection: Connection, entity_id: str) -> set[tuple[str, str]]:
+    """(supplier, reference) pairs whose newest statement shows a different amount."""
+    newest = {
+        row["supplier_id"]: row["id"]
+        for row in connection.execute(
+            f"SELECT s.id, s.supplier_id FROM Statements s WHERE s.entity_id = ? ORDER BY {_STATEMENT_ORDER}",
+            (entity_id,),
+        )
+    }
+    return {
+        (supplier_id, row["normalized_reference"])
+        for supplier_id, statement_id in newest.items()
+        for row in connection.execute(
+            """SELECT normalized_reference FROM StatementReconciliations
+               WHERE statement_id = ? AND reason_code = 'amount_mismatch' AND normalized_reference IS NOT NULL""",
+            (statement_id,),
+        )
+    }
+
+
 def _fred_duplicates(connection: Connection) -> set[str]:
     """Invoices called a possible duplicate by the newest Fred run naming them."""
     newest: dict[str, tuple[str, bool]] = {}
@@ -130,7 +150,7 @@ def month_label(run_month: str) -> str:
 
 
 def _line(
-    row: Row, evidence: _Evidence, flag: str | None, fred_duplicate: bool,
+    row: Row, evidence: _Evidence, flag: str | None, fred_duplicate: bool, amount_mismatch: bool,
     terms: str, run_id: str, run_date: date, last_due: date,
 ) -> PayRunLine:
     invoiced = _parse_date(row["invoice_date"])
@@ -146,6 +166,7 @@ def _line(
             currency=row["currency"], review_state=row["review_state"],
             owner_evidenced=evidence.owner_evidenced, disputed=evidence.disputed,
             duplicate=fred_duplicate or flag == StatementFlag.DUPLICATE.value,
+            credit=row["document_type"] == "credit_note", amount_mismatch=amount_mismatch,
         ),
         run_date, last_due,
     )
@@ -179,15 +200,17 @@ def read_lines(
     evidence = _payment_evidence(connection, entity_id)
     flags = _statement_flags(connection, entity_id)
     duplicates = _fred_duplicates(connection)
+    mismatches = _amount_mismatches(connection, entity_id)
     rows = connection.execute(
         """SELECT i.*, d.answer, d.notes, d.run_id AS answer_run_id, d.run_month AS answer_month
            FROM Invoices i LEFT JOIN PayRunDecisions d ON d.business_key = i.business_key
-           WHERE i.entity_id = ? AND i.document_type = 'invoice' AND i.processing_state = 'ledgered'""",
+           WHERE i.entity_id = ? AND i.processing_state = 'ledgered'""",
         (entity_id,),
     )
     lines = [
         _line(
             row, evidence.get(row["id"], _Evidence()), flags.get(row["id"]), row["id"] in duplicates,
+            (row["supplier_id"], row["normalized_invoice_number"]) in mismatches,
             terms.get(row["supplier_id"], "eom30"), run_id, run_date, last_due,
         )
         for row in rows

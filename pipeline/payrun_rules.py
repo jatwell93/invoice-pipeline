@@ -29,6 +29,8 @@ class InvoiceFacts:
     owner_evidenced: bool
     disputed: bool
     duplicate: bool
+    credit: bool = False
+    amount_mismatch: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,11 @@ def classify(facts: InvoiceFacts, run_date: date, last_due: date) -> Placement:
     band, low_reason = _band(facts)
     state = normalize_state(facts.review_state)
     disputed = facts.disputed or state == "disputed"
+    if facts.credit:
+        # Never netted or recommended: the owner checks it is applied.
+        if facts.outstanding_cents == 0:
+            return Placement(OMITTED, band, ())
+        return Placement(CHECK_FIRST, band, ("Credit note",))
     if facts.outstanding_cents <= 0:
         return Placement(OMITTED, band, ())
     if facts.owner_evidenced and not disputed:
@@ -96,6 +103,8 @@ def classify(facts: InvoiceFacts, run_date: date, last_due: date) -> Placement:
         doubts.append("Possible duplicate")
     if disputed:
         doubts.append("Disputed")
+    if facts.amount_mismatch:
+        doubts.append("Statement amount differs")
     if not is_aud(facts.currency):
         doubts.append("Not in Australian dollars")
     if facts.due is None:

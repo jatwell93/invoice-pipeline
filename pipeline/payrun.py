@@ -65,7 +65,8 @@ def _add_revision(
         "SELECT COALESCE(MAX(revision), 0) + 1 FROM PayRunRevisions WHERE run_id = ?", (run_id,),
     ).fetchone()[0]
     connection.execute(
-        "INSERT INTO PayRunRevisions VALUES (?, ?, ?, ?, ?, ?)",
+        """INSERT INTO PayRunRevisions(run_id, revision, run_date, grace_days, window_end, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
         (run_id, revision, run_date.isoformat(), grace_days, last_due.isoformat(), _now()),
     )
     connection.executemany(
@@ -96,11 +97,51 @@ def _free_path(folder: Path, entity_id: str, run_month: str, run_id: str, revisi
     return path
 
 
+def _import_open_run(ledger: Ledger, entity_id: str, run_month: str, override: bool) -> None:
+    """Read the owner's answers from an earlier month's open workbook before it is superseded.
+
+    Without this, answers typed into last month's file but never imported would
+    become stale and be lost. A missing, unreadable or refused file stops the run
+    unless ``override`` is set; the refusal stays recorded as an Exception.
+    """
+    # payrun_import imports this module, so import it here.
+    from .payrun_import import IMPORTED, import_payrun
+
+    issued = ledger.connection.execute(
+        """SELECT r.id, v.workbook_path FROM PayRuns r JOIN PayRunRevisions v ON v.run_id = r.id
+           WHERE r.entity_id = ? AND r.state = 'open' AND r.run_month < ?
+           ORDER BY v.revision DESC LIMIT 1""",
+        (entity_id, run_month),
+    ).fetchone()
+    if issued is None:
+        return
+    try:
+        data = Path(issued["workbook_path"] or "").read_bytes()
+    except OSError:
+        data = None
+    if data is not None:
+        known = {row[0] for row in ledger.connection.execute(
+            "SELECT file_sha256 FROM PayRunFiles WHERE run_id = ?", (issued["id"],),
+        )}
+        # Bytes already issued or imported hold no answer that is not stored.
+        if hashlib.sha256(data).hexdigest() in known:
+            return
+        if import_payrun(ledger, issued["workbook_path"]).status == IMPORTED:
+            return
+    if not override:
+        raise ValueError("payrun_previous_not_imported")
+
+
 def generate_payrun(
     ledger: Ledger, entity_id: str, output_dir: str | Path, *,
     run_date: date, grace_days: int = DEFAULT_GRACE_DAYS, packs: list[dict[str, Any]] | None = None,
+    override: bool = False,
 ) -> PayRunOutput:
-    """Write a new workbook. An open run of the same month keeps its ID."""
+    """Write a new workbook. An open run of the same month keeps its ID.
+
+    A new month first imports the open run's newest workbook from where it was
+    written (see ``_import_open_run``).
+    """
     if not isinstance(entity_id, str) or not entity_id.strip():
         raise ValueError("payrun_entity_required")
     if isinstance(run_date, datetime):
@@ -110,6 +151,7 @@ def generate_payrun(
     folder = Path(output_dir)
     folder.mkdir(parents=True, exist_ok=True)
     run_month = f"{run_date:%Y-%m}"
+    _import_open_run(ledger, entity_id, run_month, override)
 
     handle, name = tempfile.mkstemp(dir=folder, prefix=".payrun-", suffix=".tmp")
     temporary = Path(name)
@@ -127,6 +169,10 @@ def generate_payrun(
             stream.write(data)
             stream.flush()
             path = _free_path(folder, entity_id, run_month, run_id, revision)
+            connection.execute(
+                "UPDATE PayRunRevisions SET workbook_path = ? WHERE run_id = ? AND revision = ?",
+                (str(path.resolve()), run_id, revision),
+            )
         # A crash here loses only this file: the next run writes a new revision.
         os.replace(temporary, path)
     finally:
