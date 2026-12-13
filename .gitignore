@@ -60,7 +60,6 @@ build/
 
 # Trial / agent scratch (briefs, run JSON, handoff notes — never commit)
 .scratch/
-docs/ 
 
 # Editor / OS
 .idea/
