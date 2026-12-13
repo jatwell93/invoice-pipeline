@@ -296,6 +296,54 @@ CREATE TABLE IF NOT EXISTS IngestAttachments (
 );
 CREATE INDEX IF NOT EXISTS idx_ingest_run_status ON IngestRuns(status, id);
 CREATE INDEX IF NOT EXISTS idx_ingest_attachment_open ON IngestAttachments(settled, state);
+CREATE TABLE IF NOT EXISTS PayRuns (
+    id TEXT PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    run_month TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','finished','superseded')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payrun_open ON PayRuns(entity_id) WHERE state = 'open';
+CREATE TABLE IF NOT EXISTS PayRunRevisions (
+    run_id TEXT NOT NULL REFERENCES PayRuns(id),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    run_date TEXT NOT NULL,
+    grace_days INTEGER NOT NULL,
+    window_end TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    workbook_path TEXT,
+    PRIMARY KEY (run_id, revision)
+);
+CREATE TABLE IF NOT EXISTS PayRunLines (
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    invoice_id TEXT NOT NULL REFERENCES Invoices(id),
+    block TEXT NOT NULL CHECK (block IN ('recommended','not_due','check_first','awaiting_bank')),
+    due_date TEXT,
+    amount_cents INTEGER NOT NULL,
+    seen_answer TEXT,
+    seen_notes TEXT,
+    PRIMARY KEY (run_id, revision, invoice_id),
+    FOREIGN KEY (run_id, revision) REFERENCES PayRunRevisions(run_id, revision)
+);
+CREATE TABLE IF NOT EXISTS PayRunFiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    file_sha256 TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    UNIQUE (run_id, revision, file_sha256),
+    FOREIGN KEY (run_id, revision) REFERENCES PayRunRevisions(run_id, revision)
+);
+CREATE TABLE IF NOT EXISTS PayRunDecisions (
+    business_key TEXT PRIMARY KEY,
+    answer TEXT CHECK (answer IN ('Y','N')),
+    notes TEXT,
+    run_id TEXT NOT NULL REFERENCES PayRuns(id),
+    run_month TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
