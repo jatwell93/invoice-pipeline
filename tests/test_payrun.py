@@ -361,3 +361,36 @@ def test_empty_store_still_gets_a_sheet_with_zero_totals(ledger, tmp_path):
     assert view.lines == {}
     assert (view.info["Recommended total"], view.info["Check first subtotal"]) == (0, 0)
     assert view.info["Store"] == "store-a"
+
+
+def test_january_run_counts_december_as_last_month(ledger, tmp_path):
+    for number, invoiced in (("DEC", date(2026, 12, 31)), ("OLD-DEC", date(2025, 12, 31)), ("NOV", date(2026, 11, 30))):
+        add_invoice(ledger, number, 1000, invoiced)
+    view = read_sheet(run(ledger, tmp_path / "out", run_date=date(2027, 1, 1)).path)
+    last_month = {number for number, line in view.lines.items() if line.values["Last month's unpaid"] is not None}
+    assert last_month == {"DEC"}
+
+
+def test_no_ledger_text_can_become_a_formula(ledger, tmp_path):
+    formula = "=1+1"
+    add_invoice(
+        ledger, "EVIL", 1000, date(2027, 1, 15), supplier=formula, entity=formula,
+        currency=formula, due_date=formula, confidence_reasons=formula,
+    )
+    view = read_sheet(run(ledger, tmp_path / "out", entity=formula).path)
+    line = view.lines["EVIL"]
+    assert view.info["Store"] == formula
+    assert line.values["Printed due"] == formula
+    assert line.values["All unpaid"] == "=1+1 10.00"
+    assert ("check_first", "=1+1 (EOM+30)") in view.suppliers
+    assert [cell.coordinate for row in view.sheet.iter_rows() for cell in row if cell.data_type == "f"] == []
+
+
+def test_suppliers_sharing_a_name_keep_their_own_heading_and_terms(ledger, tmp_path):
+    for number, supplier, cents in (("A-1", "acme", 1000), ("B-1", "beta", 2000)):
+        add_invoice(ledger, number, cents, date(2027, 1, 15), supplier=supplier)
+    ledger.connection.execute("UPDATE Invoices SET supplier_name = 'Same Name'")
+    ledger.connection.commit()
+    view = read_sheet(run(ledger, tmp_path / "out").path)
+    amounts = {heading: row.values["Recommended"] for (_, heading), row in view.suppliers.items()}
+    assert amounts == {"Same Name (EOM+30)": dollars(1000), "Same Name (net14)": dollars(2000)}

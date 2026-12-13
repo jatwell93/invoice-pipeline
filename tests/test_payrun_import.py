@@ -451,3 +451,19 @@ def test_workbook_bytes_are_the_ones_compared(ledger, folder, tmp_path):
     copy.write_bytes(stream.getvalue())
     result = import_payrun(ledger, copy)
     assert (result.status, result.applied, decisions(ledger)) == ("imported", 0, {})
+
+
+def test_a_new_note_is_stored_beside_an_answer_that_conflicts(ledger, folder, tmp_path):
+    seed(ledger, "INV-1")
+    first, second = run(ledger, folder), run(ledger, folder)
+    import_payrun(ledger, edit(second.path, tmp_path / "new.xlsx", {"INV-1": "N"}))
+    result = import_payrun(ledger, edit(first.path, tmp_path / "old.xlsx", {"INV-1": "Y"}, notes={"INV-1": "call"}))
+    assert (result.applied, result.conflicts) == (1, 1)
+    assert decisions(ledger) == {"INV-1": ("N", "call")}
+
+
+def test_a_sheet_without_invoices_can_still_be_finished(ledger, folder, tmp_path):
+    empty = run(ledger, folder)
+    result = import_payrun(ledger, edit(empty.path, tmp_path / "done.xlsx", finished="Y"))
+    assert (result.status, result.applied, result.finished) == ("imported", 0, True)
+    assert run(ledger, folder).run_id != empty.run_id
