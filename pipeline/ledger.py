@@ -196,6 +196,36 @@ CREATE TABLE IF NOT EXISTS PaymentAllocations (
     created_at TEXT NOT NULL,
     UNIQUE(payment_id, invoice_id)
 );
+CREATE TABLE IF NOT EXISTS PayRuns (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    entity_id TEXT NOT NULL,
+    as_of TEXT NOT NULL,
+    workbook_path TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK(status IN ('open','superseded')),
+    imported_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_payrun ON PayRuns(entity_id) WHERE status='open';
+CREATE TRIGGER IF NOT EXISTS immutable_payrun BEFORE UPDATE OF
+    id, generation, entity_id, as_of, workbook_path ON PayRuns
+BEGIN SELECT RAISE(ABORT, 'immutable pay-run'); END;
+CREATE TABLE IF NOT EXISTS PayRunLines (
+    run_id TEXT NOT NULL REFERENCES PayRuns(id),
+    line_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    invoice_id TEXT REFERENCES Invoices(id),
+    reconciliation_id TEXT REFERENCES StatementReconciliations(id),
+    kind TEXT NOT NULL,
+    snapshot TEXT NOT NULL,
+    choice TEXT CHECK(choice IN ('Y','N')),
+    notes TEXT,
+    CHECK((invoice_id IS NULL) != (reconciliation_id IS NULL)),
+    PRIMARY KEY(run_id,line_id),
+    UNIQUE(run_id,position)
+);
+CREATE TRIGGER IF NOT EXISTS immutable_payrun_line BEFORE UPDATE OF
+    run_id, line_id, position, invoice_id, reconciliation_id, kind, snapshot ON PayRunLines
+BEGIN SELECT RAISE(ABORT, 'immutable pay-run line'); END;
 CREATE TABLE IF NOT EXISTS BankAccounts (
     account_alias TEXT PRIMARY KEY,
     entity_id TEXT NOT NULL
@@ -1080,6 +1110,8 @@ class Ledger:
 
     def table_rows(self, table: str) -> list[sqlite3.Row]:
         queries = {
+            "PayRuns": "SELECT * FROM PayRuns ORDER BY generation",
+            "PayRunLines": "SELECT * FROM PayRunLines ORDER BY rowid",
             "Invoices": "SELECT * FROM Invoices ORDER BY rowid",
             "Statements": "SELECT * FROM Statements ORDER BY rowid",
             "StatementLines": "SELECT * FROM StatementLines ORDER BY rowid",
