@@ -1,8 +1,8 @@
-# Invoice Tracker — Revised Plan (v4)
+# Invoice Pipeline Plan
 
-**Date:** 24 November 2026
-**Supersedes:** PLAN.md rev. 3; rev. 2 remains the record of the n8n/cloud-extraction design
-**Driver:** Fusion factory trial concluded; real-document spike proved a simpler architecture
+**Updated:** 15 December 2026
+**Development workflow:** All work runs through t3code.
+**Current milestone:** Steps 1-6 are merged on `main`; Step 7 (`evidence`) is next. This is implementation status, not pilot acceptance or go-live sign-off (see §7 and §13).
 
 ---
 
@@ -12,7 +12,7 @@ Three findings since rev. 2 collapse most of the original design's cost:
 
 1. **Supplier documents are born-digital.** All four sample PDFs carry a clean text layer (SAP NetWeaver, Create!form, Telerik producers). The OCR-engine question that drove the Azure DI vs Gemini bake-off mostly evaporates — text extraction is local, free and deterministic. A working spike already extracts every key field from all four samples and the monthly Fred report, with a validation rail that self-checks its own parse.
 2. **Extraction is a vendor-template problem, not an engine problem.** The supplier set is bounded (~50 suppliers; big-3 wholesalers = most volume). Per-vendor regex/parser maps ("vendor packs") are auditable data files, not code. A cheap LLM call covers template misses and new suppliers while packs accrete.
-3. **The orchestration overhead was the cost.** The factory trial spent ~234M tokens to land 5/36 tasks, much of it on board-state reconciliation. A single Python service replaces n8n + cloud adapters + the bake-off harness.
+3. **Keep orchestration local.** A single Python service replaces n8n and the cloud extraction stack.
 
 **Operating constraints (owner-confirmed):**
 - One owner, one machine, one entity per store. The owner is non-technical: day-to-day use must be "open a file / send an email", with no commands.
@@ -21,6 +21,8 @@ Three findings since rev. 2 collapse most of the original design's cost:
 - Real supplier documents stay out of git. Redacted real-layout fixtures stay out of git too: they live in `fixtures/redacted/` on the owner's machine and are covered by the backup. Synthetic fixtures contain no real document content and are committed so CI can defend the core behaviour.
 
 ## 2. Target architecture (single Python service)
+
+This section describes the target. See §8 for what is implemented and §13 for owner sign-off. The LLM fallback is a stub; OCR and alert delivery are not in the current implementation.
 
 ```
 watched folder (v1 dev) / invoices mailbox (IMAP poll, every N min)
@@ -79,13 +81,13 @@ Ledger (sqlite, source of truth) → generated xlsx views + document archive
 
 A failed rail check is never a low-confidence ledger row; it is an exception. Low confidence means "passed the checks on weaker evidence". Band thresholds are set from the corpus check: the Low band must contain the errors and near-misses, otherwise the weights are adjusted before go-live. The score and reasons are recomputed when a pack is fixed and the row is re-run.
 
-**LLM fallback:** Gemini flash (australia-southeast1) for template misses and low-confidence extractions — cents/month at this volume. Output is untrusted and accepted only through the same validation rail. **LLM-extracted rows are flagged `unconfirmed` in the ledger and exceptions view until the owner confirms them or a pack is added.** On a successful fallback the service drafts a candidate pack for the owner to approve, so the fallback shrinks over time.
+**Planned LLM fallback (NU-11):** Gemini flash (australia-southeast1) for template misses and low-confidence extractions — cents/month at this volume. Output is untrusted and accepted only through the same validation rail. **LLM-extracted rows are flagged `unconfirmed` in the ledger and exceptions view until the owner confirms them or a pack is added.** On a successful fallback the service drafts a candidate pack for the owner to approve, so the fallback shrinks over time.
 
 **OCR stage (image-only PDFs, after the native-text thin path):** one main supplier sends invoices as image-only PDFs, roughly 10–15% of volume. Until NU-14 and the §7 engine comparison are complete, image-only documents go to exceptions without blocking native-text go-live. The images are clean renders of the same layout as the supplier's text PDFs, with no scan degradation, so OCR accuracy should be high once enabled.
 
 - **When it runs:** only when pdf-inspector finds no usable text layer. Documents with a usable text layer never go through OCR, including `mixed` ones such as `example_1`.
 - **Engine:** local only, so nothing leaves the machine. Candidates are PaddleOCR (`PaddleOCR().predict()` returns `rec_texts` and `rec_scores`; needs the `paddlepaddle` runtime and a first-run model download) and Tesseract (lighter to install). v1 ships one of them behind a single `ocr(image) -> lines + scores` function, chosen by the comparison in §7.
-- **Output:** the OCR text is turned into the same markdown shape as the text path, then goes through the same vendor pack, entity match and validation rail. Packs for OCR-only suppliers use anchors tolerant of OCR confusions (`O`/`0`, `l`/`1`, `S`/`5`, stray spaces in numbers).
+- **Output:** the OCR text is turned into the same markdown shape as the text path, then goes through the same vendor pack, entity match and validation rail. Packs for OCR-only suppliers use anchors tolerant of OCR misreads (`O`/`0`, `l`/`1`, `S`/`5`, stray spaces in numbers).
 - **Safety net:** the arithmetic rail (ex + GST = inc, line sum = total) and the ABN checksum are the checks that catch a misread digit. An OCR-path row that fails any check is an exception, never a ledger row.
 - **Flags:** each row stores `text_source` (`native` | `ocr`) and the OCR engine and version, next to `extraction_method`. The owner sees `OCR` in the ledger and pay-run alongside the confidence band.
 - **Owner confirmation:** OCR rows stay `unconfirmed` (capped at Medium) until confirmed. Once the supplier has a measured clean record, the owner may choose to lift the cap for that supplier; this is a deliberate setting, never automatic.
@@ -93,7 +95,9 @@ A failed rail check is never a low-confidence ledger row; it is an exception. Lo
 
 **Privacy:** document text stays local except when the LLM fallback runs; then the extracted text of that one document is sent to Gemini. Redact or accept this explicitly at pilot.
 
-## 3. Payment evidence — email, not Telegram
+## 3. Payment evidence (Step 7, next)
+
+Step 6 already separates ledger rows marked `owner-evidenced` from payment candidates. Step 7 adds the authenticated mailbox path that records this evidence; a workbook answer is not payment evidence. Use synthetic mail for development and tests; live mailbox validation and the sending-address allowlist require owner confirmation (NU-10).
 
 Owner sends/forwards to the invoices mailbox with subject convention:
 
@@ -105,7 +109,7 @@ plus an optional screenshot (archived as evidence, not parsed). Classification `
 
 - **The subject line is the data; the screenshot is the evidence.** Screenshots are images, so parsing them would reintroduce the OCR problem. A vision-model read of the screenshot to cross-check the typed amount is an optional later addition, flagged if it disagrees.
 - **Matching:** supplier resolved through aliases (fuzzy, with unknown supplier → exception); total matched against, in order, an exact invoice total, a statement total, then a sum of open invoices. More than one candidate, or no candidate, → exception for the owner. The optional ref removes most ambiguity (same-amount invoices, one payment covering several).
-- **Authentication:** the Telegram allowlist is replaced by sender checks. Accept `payment_evidence` only from the owner's address(es) with SPF/DKIM pass in the `Authentication-Results` header added by the receiving mailbox provider. Never trust a sender-supplied or forwarded copy of that header; anything else becomes an exception.
+- **Authentication:** accept `payment_evidence` only from the owner's address(es) with SPF/DKIM pass in the `Authentication-Results` header added by the receiving mailbox provider. Never trust a sender-supplied or forwarded copy of that header; anything else becomes an exception.
 - **Lifecycle:** an invoice payment state is `unpaid`, `owner-evidenced`, `bank-confirmed`, `partial`, or `disputed`. A PAID email may move a matched invoice to `owner-evidenced`; only allocated bank transactions move it to `bank-confirmed` or `partial`. Ambiguous, reversed or conflicting evidence becomes `disputed`. Payments may allocate across multiple invoices, and an invoice may receive multiple allocations.
 - **Authority:** bank match remains authoritative. PAID emails are evidence and matching hints, never proof.
 
@@ -113,14 +117,14 @@ plus an optional screenshot (archived as evidence, not parsed). Classification `
 
 - **Statement reconciliation:** extract statement header + every line → match to ledger → five flags (*Reconciled to Statement / Invoice Direct from Supplier / Missing Invoice / Possible Credit / Possible Duplicate*) + balance equation per statement (opening + new − credits − payments = closing ±$0.01).
 - **Fred cross-check:** monthly Completed Invoice Summary/Credit Note Details → supplier + invoice # + total vs ledger. Spike already parses the real report; adds `-N` suffix tolerance and `$0.00` lines to the matching rules. ~85% coverage → cross-check, not source of truth. Fred places each document in the month of its **invoice date**, not its due date or terms (an invoice dated the 17th with end-of-month terms appears under the 17th). The cut-off is therefore the invoice date. The output also records received date, so an invoice dated in the report month but received after the report ran is reason-coded `not yet received` rather than treated as missing. Every variance receives one reason: missing invoice, not yet received, amount mismatch, credit mismatch, possible duplicate, supplier mismatch, split `-N` line, or unresolved.
-- **Bank matching (required before pay-run):** import the monthly NAB CSV (the parser is built and tested against a redacted sample, NU-16) and support the two pilot modes: exact per-invoice amount/reference and one payment allocated across a selected set of open invoices. Direct debits, statement-total matching, reversals and ambiguous candidates go to exceptions until evidence justifies another deterministic mode. Bank transaction identity is account + posted date + amount + bank reference + a per-file occurrence number, so two identical same-day payments stay distinct and re-importing the same file adds nothing. Imported transactions are never silently reallocated.
-- **Pay-run sheet:** per entity (store), generated on the 1st + on demand, Dext layout (grouped by supplier; due date, all unpaid, last month's unpaid, recommended payment, Y/N + notes, statement flags). Each workbook has a unique immutable pay-run ID; import is accepted only for the latest open run with that exact ID, otherwise it is rejected as stale. Each invoice line shows **Confidence** (score + band) and **Why** (reasons). Each supplier header shows its lowest-confidence line. Low rows are red, Medium amber, High unshaded. Low, `unconfirmed`, duplicate-suspected and disputed rows are excluded from the normal recommended total and shown in a separate "check first" subtotal. `owner-evidenced` rows (owner says paid, bank not yet confirmed) are not payment candidates: they are listed separately as "paid, awaiting bank" and counted in neither total. Owner Y/N + notes are imported back into sqlite on the next run (explicit import step; never overwrite owner edits).
+- **Bank matching (Step 5):** the NAB CSV parser and importer were tested with synthetic bytes using an assumed export format; validation against the pilot's actual format is still NU-16. The two supported pilot modes are exact per-invoice amount/reference and one payment allocated across a selected set of open invoices. Direct debits, statement-total matching, reversals and ambiguous candidates go to exceptions until evidence justifies another deterministic mode. Bank transaction identity is account + posted date + amount + bank reference + a per-file occurrence number, so two identical same-day payments stay distinct and re-importing the same file adds nothing. Imported transactions are never silently reallocated.
+- **Pay-run sheet (Step 6):** one Dext-style workbook per store and month, grouped by supplier, with due dates, unpaid balances, recommended amounts, statement flags, Confidence and Why, and owner Y/N + notes. The open run keeps its immutable ID across same-month revisions, which never overwrite earlier files. Returned sheets must identify a known revision of the open run; stale or invalid returns are rejected, and old revisions cannot overwrite newer answers. Only the newest revision can finish the run, and only if there are no answer conflicts. Before superseding a prior month's open run, the generator checks its latest issued workbook and imports edits; if the file is missing or cannot be imported, generation stops unless explicitly overridden. The default due window runs through month-end plus three days. Due rows with doubt (such as Low confidence, unconfirmed, possible duplicate, disputed or statement amount mismatch) stay out of the recommendation; unapplied credits go to 'Check first' without netting against the recommendation. 'Paid, awaiting bank' and 'Not due this run' stay out of both totals. Scheduling and the owner-facing trigger are Step 9, not part of the generator.
 
 ## 5. Deliverable format and running it
 
-- **sqlite is the ledger.** Ledger, exceptions and pay-run sheet are **Excel workbooks generated from it** (openpyxl) — the format the owner already works in. The owner never edits the ledger workbook directly; only the pay-run Y/N + notes columns are read back. Exceptions store their created time and expose their age; no heavier severity or owner-decision workflow is required. The ledger and exceptions workbooks carry the same Confidence, Band and Why columns with conditional formatting (red/amber/green) and a default sort of lowest confidence first, so month-end review starts with the weakest rows. Colour is always paired with the band text, not used alone.
+- **sqlite is the ledger.** Ledger, exceptions and pay-run sheet are **Excel workbooks generated from it** (openpyxl) — the format the owner already works in. The owner never edits the ledger workbook directly; only the pay-run Y/N, notes and the workbook's finish flag are read back. Exceptions store their created time and expose their age; no heavier severity or owner-decision workflow is required. The ledger and exceptions workbooks carry the same Confidence, Band and Why columns with conditional formatting (red/amber/green) and a default sort of lowest confidence first, so month-end review starts with the weakest rows. Colour is always paired with the band text, not used alone.
 - Single-machine, single-user: no Sheets/Drive. Revisit only if multi-device access is requested.
-- **Non-technical operation:** the service runs as a systemd timer; output workbooks land in a fixed folder the owner opens; "run pay-run now" is an email subject (`PAYRUN`) or a desktop shortcut, not a command.
+- **Non-technical operation (Step 9):** systemd timers will run the service and generate the monthly pay-run on the 1st. Output workbooks land in a fixed folder the owner opens; "run pay-run now" is an email subject (`PAYRUN`) or a desktop shortcut, not a command.
 - **Backups:** nightly consistent SQLite snapshot using the SQLite backup API or `VACUUM INTO`, plus the archive and required configuration, to a second location (external disk or encrypted cloud folder). Retain the records and documents required for ≥5 years with a documented rotation; alert the owner when a backup fails and perform a recorded restore test at least quarterly. Recovery target: restore last night's snapshot and re-poll at most one day of mailbox data.
 - **Monitoring:** send a daily positive digest with last successful poll, attachment disposition counts, unresolved exception count and oldest exception age. A missing digest is the alarm. An optional external dead-man ping may carry only an alive timestamp and no document content.
 - **Secrets:** v1 uses a Gmail app password in a git-ignored owner-only file (`0600` permissions). Record setup and rotation in the runbook and rotate it after suspected exposure or mailbox/security changes.
@@ -131,7 +135,6 @@ plus an optional screenshot (archived as evidence, not parsed). Classification `
 |---|---|
 | n8n stack, workflow-as-code, canonical round-trip | single Python service + systemd timer |
 | Azure DI + Vertex bake-off, pluggable engine interface | vendor packs + pdf-inspector markdown; LLM fallback only |
-| M4 harness (labeller, review pack, schema contract, report gen, memos) | corpus check = run the service over the ~50-document acceptance corpus, score in a sheet |
 | Telegram bot | `PAID …` email + screenshot, with sender authentication |
 | Link-fetch / body-only intake | classification *flags* → review queue; build when a real supplier needs it |
 | VPS hosting | runs on the existing local machine; revisit at pilot |
@@ -170,32 +173,24 @@ Choose the OCR engine on the image-only supplier's real documents, run locally.
 - **Decision rule (set before running):** pick the engine with zero rail-passing wrong values on the corpus. If both pass, pick the one that is easier to install and run. If neither does, those documents go to exceptions for manual entry and the plan is revisited.
 - **Fallback to native text:** if the supplier can be asked to send the original PDF with a text layer, that removes the OCR path for them entirely. This is a `needs-user` request (NU-15), not a dependency.
 
-## 8. Build order
+## 8. Build order and status
 
-Bootstrap and privacy rails are complete; §9 remains as their record. Owner-supplied inputs retain their `needs-user` gates and are requested before the step they block.
+A checked item means its implementation is merged on `main`; it does not certify a real mailbox, dataset, bank export or live pay-run. The owner gates in §13 still apply. The §7 acceptance and go-live checks are not marked complete.
 
-1. `extract` — promote the native-text spike: source dispatch (PDF/ODS/XLSX), classify, versioned vendor packs, entity match, validation rail and LLM fallback stub. Input comes from a watched folder. Image-only documents go to exceptions for now. **needs-user:** NU-3, NU-5 to NU-9 for pilot coverage and acceptance fixtures.
-2. `ledger` — SQLite schema (Invoices, Statements, StatementLines, Payments, PaymentAllocations, Exceptions) + xlsx view generator + archive writer + transactional processing states and crash recovery.
-3. `statements` — statement extraction, five-flag reconciliation, balance check and reason-coded Fred month-end variances. **needs-user:** NU-5 and NU-7 for one anonymised statement per big-3 wholesaler.
-4. `ingest` — IMAP poll replaces the watched folder; idempotent per message + attachment, with disposition counts. **needs-user:** NU-10.
-5. `bank` — minimal NAB CSV import, exact per-invoice matching and selected multi-invoice allocation; ambiguous rows become exceptions. **needs-user:** NU-16.
-6. `payrun` — monthly pay-run generator, immutable run ID, stale-import rejection and owner Y/N + notes import.
-7. `evidence` — PAID email convention and receiving-provider authentication checks → owner-evidenced Payments. **needs-user:** NU-10.
-8. `ocr` — choose and add the local OCR engine through the §7 comparison; until then image-only files remain exceptions. **needs-user:** NU-14; NU-15 may retire this path for the supplier.
-9. `ops` — systemd timer, daily positive digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. **needs-user:** NU-12.
-10. `v1.1` — Laya shadow classifier + comparison report; may start after step 1 and remains outside the v1 critical path.
+- [x] **1. `extract`** (`61f2594`, PR #1) - watched-folder extraction for PDF/ODS/XLSX, classification, versioned vendor packs, entity matching and validation. LLM fallback is a stub; image-only documents go to exceptions. Pilot coverage and acceptance: NU-3, NU-5 to NU-9.
+- [x] **2. `ledger`** (`ac2f336`, PR #1) - SQLite ledger, archive and XLSX views, transactional processing states and crash recovery.
+- [x] **3. `statements`** (`2ecdacf`, PR #1) - statement extraction, five-flag reconciliation, balance checks and reason-coded Fred month-end variances. Real statement coverage: NU-5 and NU-7.
+- [x] **4. `ingest`** (`8a810d3`, `48aaca3`, PR #5) - read-only IMAP polling, idempotent attachment intake, disposition counts and recovery. Live mailbox setup and validation: NU-10. The watched-folder entry point remains available.
+- [x] **5. `bank`** (`58981ec`, PR #6) - NAB CSV import, idempotent occurrence-aware transaction identity, exact per-invoice matching and selected multi-invoice allocation. Ambiguous, unmatched and unsupported cases go to exceptions. Pilot export validation: NU-16.
+- [x] **6. `payrun`** (`ee0cc71`, PR #9) - per-store workbook generation, immutable run ID and revisions, guarded Y/N + notes import, and prior-month import before rollover. Owner scheduling and the trigger remain Step 9; live month-end acceptance remains NU-13.
+- [ ] **7. `evidence` (next)** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
+- [ ] **8. `ocr`** - choose and add the local OCR engine using the §7 comparison; image-only files remain exceptions in the meantime. NU-14; NU-15 may retire this path for the supplier.
+- [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.
+- [ ] **10. `v1.1`** - Laya shadow classifier and comparison report, outside the v1 critical path.
 
-Steps 1–2 are the thin end-to-end path. Steps 3–7 complete the authoritative monthly payment loop before pay-run go-live; steps 8–9 add input coverage and unattended operation.
+## 9. Repository bootstrap
 
-## 9. Repo bootstrap (new repo; Fusion repo archived)
-
-The Fusion-era repo (`jatwell93/invoice-tracker`) is retired, not cleaned. The service starts in a new repo and folder with no history. Tasks tagged **needs-user** are in §13.
-
-1. **Close out the old repo.** Scan the untracked files for the store name and other buyer details (a "trentham" search of the working tree and all history was already clean). Commit `pipeline/` as the spike record without `PLAN-v2.md`. Push `main`; do not force-push. Save a `git bundle --all` of the old repo first. Remove the Fusion worktrees and local `fusion/*` branches. Archive the GitHub repo or make it private. *(needs-user: NU-1)*
-2. **Create the new repo and folder.** `git init`, no history. Add a short `CLAUDE.md` carrying the project context, since a new folder starts a new assistant project.
-3. **Privacy rails before any real document touches the machine** (§12): `.gitignore` entries for the private documents folder, the output workbooks folder and `.venv*/`; a read-deny rule for the private folder in the assistant's settings; the leak-scan script from §12.4. *(needs-user: NU-2, NU-4)*
-4. **Copy in only what carries over:** this plan as `PLAN.md`; `pipeline/spike.py` and `pipeline/vendors/` as the seed of the service package; committed synthetic fixtures and local-only redacted fixtures; useful `research/` notes after a check that no real supplier data is in them; conventions adapted to Python. Do not copy `.fusion/`, the n8n stack, `workflows/`, the `KB-*` cards or the Node plan-citation tooling.
-5. **Package the spike** as a `pyproject.toml` project with tests. Link to the old repo as a read-only reference.
+The Python package, privacy ignore rules and leak-scan script are in place (`3a2de57`, `c12089e`, `61f2594`); synthetic contract tests run in CI. The predecessor repository is a historical reference only. Its closeout (NU-1) and the owner's private storage/deny-list checks (NU-2 and NU-4) are not established by this repository's history.
 
 ## 13. Tasks that need the human (`needs-user`)
 
@@ -203,7 +198,7 @@ The Fusion-era repo (`jatwell93/invoice-tracker`) is retired, not cleaned. The s
 
 | ID | Task | Done when | Blocks |
 |---|---|---|---|
-| NU-1 | Close out the old repo: run the §9 scan, push `main`, remove worktrees, archive or privatise the GitHub repo | Old repo pushed, archived, and the bundle saved | Repo bootstrap |
+| NU-1 | Close out the predecessor repo: scan its working tree for sensitive data before publishing, save a local Git bundle, push without rewriting history, remove obsolete worktrees, and archive or privatise the remote | Old repo pushed, remote archived or private, and the bundle saved | Predecessor closeout only |
 | NU-2 | Create the private documents folder outside the project, on an encrypted disk, owner-only permissions, and add the assistant read-deny rule for it | Folder exists; an assistant read of a test file in it is refused | Every real-document step |
 | NU-3 | Choose the pilot store; name the big-3 wholesalers | Written down in the new repo's `CLAUDE.md` | Vendor packs, statements |
 | NU-4 | Create the leak-scan deny-list (store name, buyer ABN, bank details, staff names, street, email domains, phone numbers), kept in the private folder | File exists; the scan script runs against it | Anything entering `fixtures/` |
@@ -218,7 +213,7 @@ The Fusion-era repo (`jatwell93/invoice-tracker`) is retired, not cleaned. The s
 | NU-14 | Provide image-only invoices from the main image-sending supplier: at least 10 real files in the private folder, plus two redacted by black boxes for the shared fixtures (see §12.3: text-based anonymisers cannot edit image content, so redact the image itself, check no buyer text remains under or beside the boxes, and strip PDF metadata) | Real files in the private folder; two redacted files pass the §12.4 leak scan and a visual check | OCR stage, engine comparison |
 | NU-15 | Ask that supplier whether they can send the original PDF with a text layer instead of an image | Answer recorded; if yes, the OCR path for that supplier is retired | Nothing (optional) |
 | NU-13 | During the live check, confirm `unconfirmed` rows and compare the ledger with the manual list through at least two weeks and one full month-end Fred/NAB/pay-run cycle | Every eligible attachment has one terminal disposition; no silent miss or duplicate payable row; month-end variances are reason-coded | Go-live |
-| NU-16 | Provide a redacted NAB transaction CSV that preserves headers, date/amount/reference formats and includes synthetic or redacted examples of one invoice payment and one combined payment | Local fixture passes §12.4 review; expected allocations are recorded by safe ID | `bank`, `payrun` |
+| NU-16 | Provide a redacted NAB transaction CSV that preserves headers, date/amount/reference formats and includes synthetic or redacted examples of one invoice payment and one combined payment | Local fixture passes §12.4 review; expected allocations are recorded by safe ID | Pilot bank-format validation and live pay-run acceptance |
 
 ## 10. Open inputs needed from owner
 
@@ -298,7 +293,3 @@ Required: an Australian-aware profile (ABN, BSB, account number, phone, address,
 - **Sample size.** The acceptance corpus (about 50 documents, one frozen manifest) is scored locally. It contains enough invoices to cover every pilot supplier layout, one statement per big-3 wholesaler, representative credit/adjustment notes, the Fred report and 5–10 decoys. Pack design uses one to two local redacted documents per supplier layout; CI uses synthetic equivalents for the core contracts.
 - **Production fallback.** Use a paid or enterprise Gemini tier in an Australian region, with data-use terms checked to confirm prompts are not retained or used for training. Do not use a free tier for real documents. Send only the extracted text of the failing document, with buyer details masked where practical.
 - **Retention.** Keep real documents only as long as the archive requirement needs. Delete the downloaded test copies when the corpus check is finished.
-
----
-
-*Spike evidence: `pipeline/spike.py` + `pipeline/vendors/` — 4/4 PDFs extracted, credit-note decoy caught, Fred report reconciles to the cent. Prior analysis and gate criteria: PLAN.md §6 (retained as targets, measured by the corpus check instead of a bake-off harness).*
