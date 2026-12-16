@@ -83,6 +83,8 @@ def test_load_config_applies_defaults_and_parses_since_date(tmp_path):
     assert config.account == USERNAME
     assert re.fullmatch(r"[0-9a-f]{8}", config.account_tag)
     assert config.entities == tuple(ENTITIES)
+    assert config.owner_allowlist == ()
+    assert config.authserv_id is None
     assert hmac.compare_digest(config.password, PASSWORD)
     assert config.ledger_db == tmp_path / "ledger.sqlite3"
     assert config.archive_dir == tmp_path / "archive"
@@ -92,6 +94,22 @@ def test_load_config_applies_defaults_and_parses_since_date(tmp_path):
     observe_path = tmp_path / "observe.json"
     observe_path.write_text(json.dumps(observe), encoding="utf-8")
     assert load_config(observe_path).entities == ()
+
+
+def test_evidence_settings(tmp_path):
+    path = tmp_path / "config.json"
+    data = base_config(tmp_path)
+    data.update(owner_allowlist=["owner@example.invalid"], authserv_id="mx.invalid")
+    path.write_text(json.dumps(data))
+    config = load_config(path)
+    assert config.owner_allowlist == ("owner@example.invalid",)
+    assert config.authserv_id == "mx.invalid"
+    assert "owner@example.invalid" not in repr(config)
+    for bad in ({"owner_allowlist": USERNAME}, {"owner_allowlist": [None]},
+                {"owner_allowlist": ["bad"]}, {"authserv_id": "mx; dmarc=pass"}):
+        path.write_text(json.dumps(data | bad))
+        with pytest.raises(ConfigError, match="config_invalid"):
+            load_config(path)
 
 
 BAD_ENTITIES = [

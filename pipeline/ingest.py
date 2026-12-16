@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Callable, Iterable, Iterator
@@ -61,6 +62,8 @@ class IngestConfig:
     ledger_db: Path = Path()
     archive_dir: Path = Path()
     entities: tuple[dict[str, Any], ...] = ()
+    owner_allowlist: tuple[str, ...] = field(default=(), repr=False)
+    authserv_id: str | None = None
 
     @property
     def account(self) -> str:
@@ -173,6 +176,17 @@ def load_config(path: str | Path) -> IngestConfig:
     if since is None:
         raise ConfigError(CONFIG_INVALID)
     entities = _entities(data.get("entities"))
+    owners = data.get("owner_allowlist", [])
+    provider = data.get("authserv_id")
+    if not isinstance(owners, list) or any(
+        not isinstance(owner, str) or not re.fullmatch(r"[^@\s<>,;]+@[a-zA-Z0-9.-]+", owner)
+        for owner in owners
+    ):
+        raise ConfigError(CONFIG_INVALID)
+    if provider is not None and (
+        not isinstance(provider, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", provider)
+    ):
+        raise ConfigError(CONFIG_INVALID)
 
     host = data.get("host", "imap.gmail.com")
     if not isinstance(host, str) or not host:
@@ -209,6 +223,8 @@ def load_config(path: str | Path) -> IngestConfig:
         ledger_db=ledger_db,
         archive_dir=archive_dir,
         entities=entities,
+        owner_allowlist=tuple(owners),
+        authserv_id=provider,
     )
 
 
