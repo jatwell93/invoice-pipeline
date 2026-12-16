@@ -20,6 +20,7 @@ from payrun_helpers import (
 )
 
 from pipeline import payrun
+from pipeline.bank import import_nab_csv
 from pipeline.ledger import Ledger
 
 
@@ -162,6 +163,24 @@ def test_a3_sheet_matches_the_agreed_layout_and_ledger_cents(ledger, tmp_path):
     assert not any(
         cell.data_type == "f" for sheet in view.book for row in sheet.iter_rows() for cell in row
     )
+
+
+def test_bank_settlement_removes_evidence_from_next_payrun(ledger, tmp_path):
+    for number, state in [("OWNER", "owner-evidenced"), ("DOUBT", "disputed")]:
+        invoice = add_invoice(ledger, number, 10000, date(2027, 1, 15))
+        add_payment(ledger, invoice, 10000, state)
+    before = read_sheet(run(ledger, tmp_path / "out").path)
+    assert before.lines["OWNER"].block == "awaiting_bank"
+    assert before.lines["DOUBT"].block == "check_first"
+    assert before.lines["DOUBT"].values["Why"] == "Disputed"
+
+    data = (b"Date,Amount,Reference,Type\n"
+            b"02/02/2027,-100.00,OWNER,Transfer\n"
+            b"02/02/2027,-100.00,DOUBT,Transfer\n")
+    results = import_nab_csv(ledger, data, account_alias="test-account", entity_id="store-a")
+    assert [result.status for result in results] == ["allocated", "allocated"]
+    after = read_sheet(run(ledger, tmp_path / "out", run_date=MAR).path)
+    assert not after.lines
 
 
 def test_outstanding_ignores_owner_evidenced_and_disputed_money(ledger, tmp_path):

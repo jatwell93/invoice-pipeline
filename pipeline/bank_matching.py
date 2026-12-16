@@ -30,7 +30,11 @@ def _eligible_invoices(
 
 def _outstanding_cents(ledger: Ledger, invoice: Row) -> int:
     allocations = ledger.connection.execute(
-        "SELECT amount_cents FROM PaymentAllocations WHERE invoice_id = ?",
+        """SELECT a.amount_cents
+           FROM PaymentAllocations a
+           JOIN Payments p ON p.id = a.payment_id
+           WHERE a.invoice_id = ?
+             AND replace(lower(p.payment_state), '_', '-') NOT IN ('owner-evidenced', 'disputed')""",
         (invoice["id"],),
     )
     # Python's integer sum also handles older allocations whose total may
