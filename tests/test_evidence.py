@@ -1,14 +1,115 @@
+from contextlib import closing
 from datetime import date
 from email.message import EmailMessage
 
 import pytest
+from payrun_helpers import add_invoice, add_payment
 
 from pipeline.attachments import scan_message
-from pipeline.evidence import Evidence, EvidenceError, parse_evidence
+from pipeline.evidence import (
+    Evidence,
+    EvidenceError,
+    Resolution,
+    parse_evidence,
+    resolve_evidence,
+)
+from pipeline.ledger import Ledger
 
 OWNER = "owner@example.invalid"
+DAY = date(2026, 1, 15)
 PASS = "mx.invalid; dmarc=pass"
 PACKS = [{"id": "blue", "match_names": ["Blue Sky", "Blue Sky 7", "123"]}]
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as opened:
+        yield opened
+
+
+def resolve(ledger, cents, ref=None):
+    return resolve_evidence(ledger.connection, Evidence("acme", cents, None, ref))
+
+
+def test_exact_then_all_open_without_subsets(ledger):
+    first = add_invoice(ledger, "A-1", 100, DAY)
+    second = add_invoice(ledger, "B", 200, DAY)
+    third = add_invoice(ledger, "C", 300, DAY)
+    add_invoice(ledger, "C", 300, DAY, supplier="other")
+    assert resolve(ledger, 300) == Resolution(allocations=((third, 300),))
+    assert resolve(ledger, 500) == Resolution("evidence_unmatched")
+    assert resolve(ledger, 600) == Resolution(allocations=((first, 100), (second, 200), (third, 300)))
+    assert resolve(ledger, 100, "a1") == Resolution(allocations=((first, 100),))
+    assert resolve(ledger, 300, "unknown") == Resolution("evidence_unmatched")
+    assert resolve(ledger, 600, "---") == Resolution("evidence_unmatched")
+    assert resolve(ledger, 300, "a1") == Resolution("evidence_conflict", dispute_ids=(first,))
+    assert not ledger.table_rows("Payments")
+
+
+def test_ties_and_cross_entity_candidates(ledger):
+    first = add_invoice(ledger, "A", 100, DAY)
+    add_invoice(ledger, "B", 100, DAY)
+    assert resolve(ledger, 100) == Resolution("evidence_ambiguous")
+    assert resolve(ledger, 100, "A") == Resolution(allocations=((first, 100),))
+    add_invoice(ledger, "A", 200, DAY, entity="store-b")
+    assert resolve(ledger, 400) == Resolution("evidence_ambiguous")
+    assert resolve(ledger, 150, "A") == Resolution("evidence_ambiguous")
+    assert resolve(ledger, 200, "A") == Resolution("evidence_ambiguous")
+
+
+@pytest.mark.parametrize("column,value", [
+    ("document_type", "credit_note"), ("currency", "USD"), ("total_cents", 0),
+    ("total_cents", -100), ("processing_state", "exception"), ("review_state", "disputed"),
+    ("review_state", "unconfirmed"), ("review_state", "DUPLICATE_SUSPECTED"),
+])
+def test_ineligible_targets_cannot_be_paid_or_disputed(ledger, column, value):
+    add_invoice(ledger, "X", 100, DAY)
+    ledger.connection.execute(f"UPDATE Invoices SET {column} = ?", (value,))
+    assert resolve(ledger, 100) == Resolution("evidence_unmatched")
+    assert resolve(ledger, 90, "X") == Resolution("evidence_unmatched")
+
+
+@pytest.mark.parametrize("state,cents", [("bank-confirmed", 100), ("partial", 40),
+                                         ("bank-confirmed", 40), ("disputed", 100)])
+def test_protected_allocations_never_become_targets(ledger, state, cents):
+    invoice = add_invoice(ledger, "X", 100, DAY)
+    add_payment(ledger, invoice, cents, state)
+    for total in (100, 60):
+        assert resolve(ledger, total, "X") == Resolution("evidence_unmatched")
+    assert resolve(ledger, 100) == Resolution("evidence_unmatched")
+
+
+def test_duplicate_is_not_a_conflict_and_bank_protection_wins(ledger):
+    invoice = add_invoice(ledger, "X", 100, DAY)
+    add_payment(ledger, invoice, 100, "OWNER_EVIDENCED")
+    assert resolve(ledger, 100) == Resolution("evidence_duplicate")
+    assert resolve(ledger, 100, "X") == Resolution("evidence_duplicate")
+    assert resolve(ledger, 90) == Resolution("evidence_unmatched")
+    assert resolve(ledger, 90, "X") == Resolution("evidence_conflict", dispute_ids=(invoice,))
+    add_payment(ledger, invoice, 20, "bank-confirmed")
+    assert resolve(ledger, 90, "X") == Resolution("evidence_unmatched")
+
+
+def test_repeated_group_evidence_cannot_be_redirected_to_new_invoices(ledger):
+    payment = ledger.create_payment(payment_identity="group", amount_cents=300, payment_state="owner-evidenced")
+    for number, cents in [("A", 100), ("B", 200)]:
+        invoice = add_invoice(ledger, number, cents, DAY)
+        ledger.allocate_payment(payment, invoice, amount_cents=cents)
+    assert resolve(ledger, 300) == Resolution("evidence_duplicate")
+    new = add_invoice(ledger, "C", 300, DAY)
+    assert resolve(ledger, 300) == Resolution("evidence_duplicate")
+    assert resolve(ledger, 300, "C") == Resolution(allocations=((new, 300),))
+    assert resolve(ledger, 100, "A") == Resolution("evidence_duplicate")
+
+
+def test_open_sum_ignores_settled_invoices_and_protects_bank_targets(ledger):
+    first = add_invoice(ledger, "A", 100, DAY)
+    second = add_invoice(ledger, "B", 200, DAY)
+    paid = add_invoice(ledger, "C", 400, DAY)
+    add_payment(ledger, paid, 400, "bank-confirmed")
+    assert resolve(ledger, 300) == Resolution(allocations=((first, 100), (second, 200)))
+    assert resolve(ledger, 300, "C") == Resolution("evidence_unmatched")
+    assert resolve(ledger, 700) == Resolution("evidence_unmatched")
 
 
 def mail(subject="PAID Blue Sky 10", sender=OWNER, results=(PASS,)):

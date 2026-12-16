@@ -2,7 +2,11 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from email.message import EmailMessage
+from sqlite3 import Connection, Row
 from typing import Any
+
+from .payrun_rules import normalize_state
+from .statements import normalize_reference
 
 
 @dataclass(frozen=True)
@@ -15,6 +19,118 @@ class Evidence:
 
 class EvidenceError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class Resolution:
+    rejection: str | None = None
+    allocations: tuple[tuple[str, int], ...] = ()
+    dispute_ids: tuple[str, ...] = ()
+
+
+_UNMATCHED = Resolution("evidence_unmatched")
+_AMBIGUOUS = Resolution("evidence_ambiguous")
+_DUPLICATE = Resolution("evidence_duplicate")
+
+
+def _resolve_targets(targets: list[Row], owners: set[str], total: int) -> Resolution:
+    if not targets:
+        return _UNMATCHED
+    if len({row["entity_id"] for row in targets}) != 1:
+        return _AMBIGUOUS
+    allocations = tuple((row["id"], row["total_cents"]) for row in targets)
+    if sum(cents for _, cents in allocations) != total:
+        return _UNMATCHED
+    if any(identifier in owners for identifier, _ in allocations):
+        return _DUPLICATE
+    return Resolution(allocations=allocations)
+
+
+def _statement_targets(db: Connection, statement: Row, invoices: list[Row]) -> list[Row]:
+    by_ref = {
+        row["normalized_invoice_number"]: row for row in invoices
+        if row["entity_id"] == statement["entity_id"]
+    }
+    targets = {}
+    for line in db.execute(
+        "SELECT normalized_reference, amount_cents FROM StatementLines "
+        "WHERE statement_id = ? AND role = 'debit' AND amount_cents > 0 ORDER BY line_order",
+        (statement["id"],),
+    ):
+        ref = line["normalized_reference"]
+        invoice = by_ref.get(ref)
+        if not ref or invoice is None or invoice["total_cents"] != line["amount_cents"]:
+            return []
+        targets[invoice["id"]] = invoice
+    if sum(row["total_cents"] for row in targets.values()) != statement["closing_balance_cents"]:
+        return []
+    return list(targets.values())
+
+
+def _payment_history(db: Connection, evidence: Evidence) -> tuple[set[str], set[str], bool]:
+    owners = set()
+    protected = set()
+    repeated = False
+    for payment in db.execute(
+        "SELECT a.invoice_id, p.payment_state, p.amount_cents FROM PaymentAllocations a "
+        "JOIN Payments p ON p.id = a.payment_id JOIN Invoices i ON i.id = a.invoice_id "
+        "WHERE i.supplier_id = ?", (evidence.vendor_id,),
+    ):
+        if normalize_state(payment["payment_state"]) == "owner-evidenced":
+            owners.add(payment["invoice_id"])
+            if payment["amount_cents"] == evidence.total_cents:
+                repeated = True
+        else:
+            protected.add(payment["invoice_id"])
+
+    return owners, protected, repeated
+
+
+def resolve_evidence(db: Connection, evidence: Evidence) -> Resolution:
+    ref = normalize_reference(evidence.ref)
+    if evidence.ref is not None and not ref:
+        return _UNMATCHED
+    total = evidence.total_cents
+    owners, protected, repeated = _payment_history(db, evidence)
+    if not ref and repeated:
+        return _DUPLICATE
+
+    invoices = list(db.execute(
+        "SELECT id, entity_id, normalized_invoice_number, total_cents FROM Invoices "
+        "WHERE supplier_id = ? AND document_type = 'invoice' AND processing_state = 'ledgered' "
+        "AND currency = 'AUD' AND total_cents > 0 AND replace(lower(review_state), '_', '-') "
+        "NOT IN ('disputed', 'unconfirmed', 'duplicate-suspected') ORDER BY rowid",
+        (evidence.vendor_id,),
+    ))
+    available = [row for row in invoices if row["id"] not in protected]
+    opened = [row for row in available if row["id"] not in owners]
+    if not ref:
+        exact = [row for row in opened if row["total_cents"] == total]
+        if len(exact) > 1:
+            return _AMBIGUOUS
+        if exact:
+            return _resolve_targets(exact, owners, total)
+
+    statements = db.execute(
+        "SELECT id, entity_id, statement_number, closing_balance_cents FROM Statements "
+        "WHERE supplier_id = ? AND processing_state = 'non_ledger' "
+        "AND (? OR closing_balance_cents = ?)", (evidence.vendor_id, bool(ref), total),
+    )
+    matching = [row for row in statements if not ref or normalize_reference(row["statement_number"]) == ref]
+    if len(matching) > 1:
+        return _AMBIGUOUS
+    targets = opened
+    if ref:
+        targets = [row for row in invoices if row["normalized_invoice_number"] == ref]
+        if len(targets) + len(matching) > 1:
+            return _AMBIGUOUS
+        if targets and targets[0]["id"] in protected:
+            return _UNMATCHED
+    if matching:
+        targets = _statement_targets(db, matching[0], available)
+    if ref and targets and sum(row["total_cents"] for row in targets) != total:
+        return Resolution("evidence_conflict", dispute_ids=tuple(row["id"] for row in targets))
+    return _resolve_targets(targets, owners, total)
 
 
 _RESULT = re.compile(

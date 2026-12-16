@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
 
 import pytest
+from payrun_helpers import add_invoice, add_payment
 
 from pipeline.documents import ExtractionResult
+from pipeline.evidence import Evidence, Resolution, resolve_evidence
 from pipeline.ledger import Ledger
 from pipeline.statements import StatementFlag, reconcile, statement_balance
 
@@ -32,6 +35,69 @@ def _statement(*, lines: list[dict], supplier_id: str | None = "S1") -> Extracti
         "closing_balance": Decimal("30.00"), "lines": lines,
     }
     return ExtractionResult(True, "statement", fields, {})
+
+
+def statement_target(ledger, number, cents):
+    return add_invoice(ledger, number, cents, date(2026, 1, 15), entity="E1", supplier="S1")
+
+
+def match_statement(ledger, ref="st1", cents=3000):
+    return resolve_evidence(ledger.connection, Evidence("S1", cents, None, ref))
+
+
+def test_evidence_uses_current_debits_once_and_obeys_tier_order(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        lines = [_line("1", "INV-1", 1000), _line("2", "inv1", 1000),
+                 _line("3", "INV2", 2000), _line("4", "P", 500, "payment"),
+                 _line("5", "C", 100, "credit")]
+        ledger.process(_statement(lines=lines), b"early statement")
+        first = statement_target(ledger, "INV1", 1000)
+        assert match_statement(ledger) == Resolution("evidence_unmatched")
+        second = statement_target(ledger, "INV-2", 2000)
+        statement_target(ledger, "OTHER", 4000)
+        expected = Resolution(allocations=((first, 1000), (second, 2000)))
+        assert match_statement(ledger) == match_statement(ledger, None) == expected
+        exact = statement_target(ledger, "EXACT", 3000)
+        assert match_statement(ledger, None) == Resolution(allocations=((exact, 3000),))
+        assert match_statement(ledger) == expected
+        assert match_statement(ledger, cents=3100) == Resolution(
+            "evidence_conflict", dispute_ids=(first, second),
+        )
+        add_payment(ledger, first, 1000, "owner-evidenced")
+        assert match_statement(ledger) == Resolution("evidence_duplicate")
+        add_payment(ledger, second, 100, "bank-confirmed")
+        assert match_statement(ledger, cents=3100) == Resolution("evidence_unmatched")
+
+
+@pytest.mark.parametrize("extra", ["missing", "protected", "mismatch", "short"])
+def test_statement_cannot_drop_a_debit_or_force_coverage(tmp_path, extra):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        statement_target(ledger, "A", 1000)
+        statement_target(ledger, "B", 2000)
+        lines = [_line("1", "A", 1000), _line("2", "B", 2000)]
+        if extra == "short":
+            lines.pop()
+        elif extra == "mismatch":
+            lines[0]["amount_cents"] = 999
+        else:
+            lines.append(_line("3", "X", 500))
+            if extra == "protected":
+                add_payment(ledger, statement_target(ledger, "X", 500), 500, "bank-confirmed")
+        ledger.process(_statement(lines=lines), b"incomplete")
+        assert match_statement(ledger) == Resolution("evidence_unmatched")
+        assert match_statement(ledger, None) == Resolution("evidence_unmatched")
+
+
+def test_statement_tie_stops_before_supplier_sum(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        first = statement_target(ledger, "A", 1000)
+        second = statement_target(ledger, "B", 2000)
+        for number in ("S1", "S2"):
+            statement = _statement(lines=[_line("1", "A", 1000), _line("2", "B", 2000)])
+            statement.fields["statement_number"] = number
+            ledger.process(statement, number.encode())
+        assert match_statement(ledger, None) == Resolution("evidence_ambiguous")
+        assert match_statement(ledger, "S-2") == Resolution(allocations=((first, 1000), (second, 2000)))
 
 
 def _credit_note() -> ExtractionResult:
