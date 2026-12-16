@@ -61,8 +61,9 @@ build/
 # Trial / agent scratch (briefs, run JSON, handoff notes — never commit)
 .scratch/
 
-# Editor / OS
+# Editor / OS / tools
 .idea/
 .vscode/
 .DS_Store
 .omo/
+bin/
