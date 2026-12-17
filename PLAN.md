@@ -1,8 +1,8 @@
 # Invoice Pipeline Plan
 
-**Updated:** 15 December 2026
+**Updated:** 18 December 2026
 **Development workflow:** All work runs through t3code.
-**Current milestone:** Steps 1-6 are merged on `main`; Step 7 (`evidence`) is next. This is implementation status, not pilot acceptance or go-live sign-off (see §7 and §13).
+**Current milestone:** Steps 1-7 are merged on `main`; Step 8 (`ocr`) is next.
 
 ---
 
@@ -95,9 +95,9 @@ A failed rail check is never a low-confidence ledger row; it is an exception. Lo
 
 **Privacy:** document text stays local except when the LLM fallback runs; then the extracted text of that one document is sent to Gemini. Redact or accept this explicitly at pilot.
 
-## 3. Payment evidence (Step 7, next)
+## 3. Payment evidence (Step 8, next)
 
-Step 6 already separates ledger rows marked `owner-evidenced` from payment candidates. Step 7 adds the authenticated mailbox path that records this evidence; a workbook answer is not payment evidence. Use synthetic mail for development and tests; live mailbox validation and the sending-address allowlist require owner confirmation (NU-10).
+Step 6 already separates ledger rows marked `owner-evidenced` from payment candidates. Step 7 added the authenticated mailbox path that records this evidence; a workbook answer is not payment evidence. Use synthetic mail for development and tests; live mailbox validation and the sending-address allowlist require owner confirmation (NU-10).
 
 Owner sends/forwards to the invoices mailbox with subject convention:
 
@@ -186,7 +186,7 @@ A checked item means its implementation is merged on `main`; it does not certify
 - [x] **4. `ingest`** (`8a810d3`, `48aaca3`, PR #5) - read-only IMAP polling, idempotent attachment intake, disposition counts and recovery. Live mailbox setup and validation: NU-10. The watched-folder entry point remains available.
 - [x] **5. `bank`** (`58981ec`, PR #6) - NAB CSV import, idempotent occurrence-aware transaction identity, exact per-invoice matching and selected multi-invoice allocation. Ambiguous, unmatched and unsupported cases go to exceptions. Pilot export validation: NU-16.
 - [x] **6. `payrun`** (`ee0cc71`, PR #9) - per-store workbook generation, immutable run ID and revisions, guarded Y/N + notes import, and prior-month import before rollover. Owner scheduling and the trigger remain Step 9; live month-end acceptance remains NU-13.
-- [ ] **7. `evidence` (next)** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
+- [x] **7. `evidence` (next)** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
 - [ ] **8. `ocr`** - choose and add the local OCR engine using the §7 comparison; image-only files remain exceptions in the meantime. NU-14; NU-15 may retire this path for the supplier.
 - [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.
 - [ ] **10. `v1.1`** - Laya shadow classifier and comparison report, outside the v1 critical path.
