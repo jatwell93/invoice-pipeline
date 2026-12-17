@@ -719,9 +719,17 @@ class Ledger:
                     ).fetchone()
                     if current["state"] in TERMINAL_STATES:
                         return self._disposition_from_row(current)
-                    if any(current[key] != row[key] for key in ("source_identity", "content_hash", "archive_reference", "kind")):
-                        raise ValueError("evidence_source_changed")
-                    disposition = self._write_evidence(current, outcome)
+                    self.connection.execute("SAVEPOINT evidence_effects")
+                    try:
+                        if any(current[key] != row[key] for key in ("source_identity", "content_hash", "archive_reference", "kind")):
+                            raise ValueError("evidence_source_changed")
+                        disposition = self._write_evidence(current, outcome)
+                    except (ValueError, TypeError):
+                        self.connection.execute("ROLLBACK TO evidence_effects")
+                        category = "evidence_invalid_data"
+                        self._insert_exception(current, category, retryable=False)
+                        disposition = Disposition(document_id, "exception", current["archive_reference"], category)
+                    self.connection.execute("RELEASE evidence_effects")
                 else:
                     result = ExtractionResult(
                         bool(row["accepted"]), row["kind"] or "other",

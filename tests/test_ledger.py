@@ -81,6 +81,28 @@ def test_evidence_integrity_failure_never_settles(tmp_path, problem):
             assert ledger.recover()[0].state == "non_ledger"
 
 
+@pytest.mark.parametrize("error", [ValueError, TypeError])
+def test_invalid_evidence_write_rolls_back_and_is_terminal(tmp_path, monkeypatch, error):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        add_invoice(ledger, "A", 300, CLAIM.paid_on)
+        allocate = ledger.allocate_payment
+
+        def fail(*args, **kwargs):
+            allocate(*args, **kwargs)
+            raise error("private-error-canary")
+
+        monkeypatch.setattr(ledger, "allocate_payment", fail)
+        data = manifest_bytes("mail", CLAIM, ())
+        result = ledger.process(PAID, data, source_identity="mail")
+        assert (result.state, result.category) == ("exception", "evidence_invalid_data")
+        assert not ledger.table_rows("Payments") and not ledger.table_rows("PaymentAllocations")
+        assert ledger.recover() == []
+        assert ledger.process(PAID, data, source_identity="mail") == result
+        [exception] = ledger.table_rows("Exceptions")
+        assert (exception["category"], exception["retryable"]) == ("evidence_invalid_data", 0)
+        assert "private-error-canary" not in str(dict(exception))
+
+
 def test_evidence_allocation_failure_rolls_back_and_retries(tmp_path, monkeypatch):
     with closing(Ledger(archive=tmp_path)) as ledger:
         for number, cents in [("A", 100), ("B", 200)]:

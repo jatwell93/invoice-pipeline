@@ -172,6 +172,8 @@ def resolve_evidence(db: Connection, evidence: Evidence) -> Resolution:
             return _AMBIGUOUS
         if exact:
             return _resolve_targets(exact, owners, total)
+        if repeated:
+            return _DUPLICATE
 
     statements = db.execute(
         "SELECT id, entity_id, statement_number, closing_balance_cents FROM Statements "
@@ -192,10 +194,7 @@ def resolve_evidence(db: Connection, evidence: Evidence) -> Resolution:
         targets = _statement_targets(db, matching[0], available)
     if ref and targets and sum(row["total_cents"] for row in targets) != total:
         return Resolution("evidence_conflict", dispute_ids=tuple(row["id"] for row in targets))
-    result = _resolve_targets(targets, owners, total)
-    if not ref and repeated and result == _UNMATCHED:
-        return _DUPLICATE
-    return result
+    return _resolve_targets(targets, owners, total)
 
 
 _RESULT = re.compile(

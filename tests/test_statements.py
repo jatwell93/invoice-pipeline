@@ -88,6 +88,18 @@ def test_statement_cannot_drop_a_debit_or_force_coverage(tmp_path, extra):
         assert match_statement(ledger, None) == Resolution("evidence_unmatched")
 
 
+def test_repeated_claim_requires_reference_before_statement_match(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        old = statement_target(ledger, "OLD", 3000)
+        add_payment(ledger, old, 3000, "owner-evidenced")
+        first = statement_target(ledger, "A", 1000)
+        second = statement_target(ledger, "B", 2000)
+        statement = _statement(lines=[_line("1", "A", 1000), _line("2", "B", 2000)])
+        ledger.process(statement, b"new statement")
+        assert match_statement(ledger, None) == Resolution("evidence_duplicate")
+        assert match_statement(ledger, "ST-1") == Resolution(allocations=((first, 1000), (second, 2000)))
+
+
 def test_statement_tie_stops_before_supplier_sum(tmp_path):
     with closing(Ledger(archive=tmp_path)) as ledger:
         first = statement_target(ledger, "A", 1000)
