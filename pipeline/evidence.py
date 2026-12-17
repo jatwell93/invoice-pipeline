@@ -42,7 +42,10 @@ def _encode_manifest(identity: str, outcome: Evidence | str, hashes: list[str]) 
             "vendor_id": outcome.vendor_id, "total_cents": outcome.total_cents,
             "paid_on": outcome.paid_on.isoformat() if outcome.paid_on else None, "ref": outcome.ref,
         }
-    elif outcome in ("evidence_auth", "evidence_subject"):
+    elif outcome in (
+        "evidence_auth", "evidence_subject", "evidence_duplicate",
+        "evidence_auth_documents_ignored", "evidence_subject_documents_ignored",
+    ):
         payload["rejection"] = outcome
     else:
         raise EvidenceError("evidence_manifest")
@@ -127,14 +130,20 @@ def _payment_history(db: Connection, evidence: Evidence) -> tuple[set[str], set[
     owners = set()
     protected = set()
     repeated = False
+    paid_on = evidence.paid_on.isoformat() if evidence.paid_on else None
     for payment in db.execute(
-        "SELECT a.invoice_id, p.payment_state, p.amount_cents FROM PaymentAllocations a "
+        "SELECT a.invoice_id, p.payment_state, p.amount_cents, p.payment_date, p.reference "
+        "FROM PaymentAllocations a "
         "JOIN Payments p ON p.id = a.payment_id JOIN Invoices i ON i.id = a.invoice_id "
         "WHERE i.supplier_id = ?", (evidence.vendor_id,),
     ):
         if normalize_state(payment["payment_state"]) == "owner-evidenced":
             owners.add(payment["invoice_id"])
-            if payment["amount_cents"] == evidence.total_cents:
+            if (
+                payment["amount_cents"] == evidence.total_cents
+                and payment["payment_date"] == paid_on
+                and payment["reference"] is None
+            ):
                 repeated = True
         else:
             protected.add(payment["invoice_id"])
@@ -148,9 +157,6 @@ def resolve_evidence(db: Connection, evidence: Evidence) -> Resolution:
         return _UNMATCHED
     total = evidence.total_cents
     owners, protected, repeated = _payment_history(db, evidence)
-    if not ref and repeated:
-        return _DUPLICATE
-
     invoices = list(db.execute(
         "SELECT id, entity_id, normalized_invoice_number, total_cents FROM Invoices "
         "WHERE supplier_id = ? AND document_type = 'invoice' AND processing_state = 'ledgered' "
@@ -186,12 +192,15 @@ def resolve_evidence(db: Connection, evidence: Evidence) -> Resolution:
         targets = _statement_targets(db, matching[0], available)
     if ref and targets and sum(row["total_cents"] for row in targets) != total:
         return Resolution("evidence_conflict", dispute_ids=tuple(row["id"] for row in targets))
-    return _resolve_targets(targets, owners, total)
+    result = _resolve_targets(targets, owners, total)
+    if not ref and repeated and result == _UNMATCHED:
+        return _DUPLICATE
+    return result
 
 
 _RESULT = re.compile(
     r"([a-z][a-z0-9_-]*)\s*=\s*([a-z][a-z0-9_-]*)"
-    r"(?:\s+(?:reason|[a-z]+\.[a-z0-9_-]+)\s*=\s*[^\s;=]+)*",
+    r"(?:\s+(?:reason|action|[a-z]+\.[a-z0-9_-]+)\s*=\s*[^\s;=]+)*",
     re.ASCII | re.IGNORECASE,
 )
 

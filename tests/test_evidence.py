@@ -90,16 +90,33 @@ def test_duplicate_is_not_a_conflict_and_bank_protection_wins(ledger):
     assert resolve(ledger, 90, "X") == Resolution("evidence_unmatched")
 
 
-def test_repeated_group_evidence_cannot_be_redirected_to_new_invoices(ledger):
+def test_prior_group_does_not_block_an_exact_open_invoice(ledger):
     payment = ledger.create_payment(payment_identity="group", amount_cents=300, payment_state="owner-evidenced")
     for number, cents in [("A", 100), ("B", 200)]:
         invoice = add_invoice(ledger, number, cents, DAY)
         ledger.allocate_payment(payment, invoice, amount_cents=cents)
     assert resolve(ledger, 300) == Resolution("evidence_duplicate")
     new = add_invoice(ledger, "C", 300, DAY)
-    assert resolve(ledger, 300) == Resolution("evidence_duplicate")
+    assert resolve(ledger, 300) == Resolution(allocations=((new, 300),))
     assert resolve(ledger, 300, "C") == Resolution(allocations=((new, 300),))
     assert resolve(ledger, 100, "A") == Resolution("evidence_duplicate")
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_recurring_total_matches_current_open_invoices(ledger, confirmed):
+    old = add_invoice(ledger, "OLD", 300, DAY)
+    add_payment(ledger, old, 300, "owner-evidenced")
+    if confirmed:
+        add_payment(ledger, old, 300, "bank-confirmed")
+    later = Evidence("acme", 300, date(2026, 2, 15), None)
+    assert resolve_evidence(ledger.connection, later) == Resolution("evidence_unmatched")
+    first = add_invoice(ledger, "NEW1", 100, DAY)
+    second = add_invoice(ledger, "NEW2", 200, DAY)
+    assert resolve(ledger, 300) == Resolution(allocations=((first, 100), (second, 200)))
+    exact = add_invoice(ledger, "NEW3", 300, DAY)
+    assert resolve_evidence(ledger.connection, later) == Resolution(allocations=((exact, 300),))
+    add_invoice(ledger, "NEW4", 300, DAY)
+    assert resolve(ledger, 300) == Resolution("evidence_ambiguous")
 
 
 def test_open_sum_ignores_settled_invoices_and_protects_bank_targets(ledger):
@@ -171,6 +188,13 @@ def test_ambiguous_pack():
 def test_untrusted_results(results):
     with pytest.raises(EvidenceError, match="^evidence_auth$"):
         parse(mail(results=results))
+
+
+def test_provider_action_property_requires_explicit_dmarc_pass():
+    result = "mx.invalid; dmarc=pass action=none header.from=example.invalid"
+    assert parse(mail(results=(result,))) == Evidence("blue", 1000, None, None)
+    with pytest.raises(EvidenceError, match="evidence_auth"):
+        parse(mail(results=(result.replace("pass", "fail"), PASS)))
 
 
 def test_folded_outer_headers():

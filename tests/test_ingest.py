@@ -448,7 +448,7 @@ def test_paid_observe_then_produce_balances_and_privacy(configured_poll, monkeyp
     config = paid_config(configured_poll)
     messages = {
         1: paid_mail(), 2: paid_mail("pAiD Synthetic Office 1 B", images=(b"one", b"two"), pdf=True),
-        3: paid_mail("PAIDUP private-subject-canary", pdf=True), 4: paid_mail(auth="fail"),
+        3: paid_mail("PAIDUP private-subject-canary", pdf=True), 4: paid_mail(auth="fail", pdf=True),
         5: b"Subject: PAID Synthetic Office 1 C\r\nFrom: owner@example.invalid\r\n"
            b"Authentication-Results: mx.invalid; dmarc=pass\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
     }
@@ -464,12 +464,26 @@ def test_paid_observe_then_produce_balances_and_privacy(configured_poll, monkeyp
     assert (report.non_ledger, report.exceptions, report.documents_archived, _partition(report)) == (2, 3, 5, (5, 5))
     assert _rows(config, "SELECT DISTINCT part_path, settled FROM IngestAttachments") == [("evidence", 1)]
     assert _rows(config, "SELECT category FROM Exceptions ORDER BY rowid") == [
-        ("evidence_subject",), ("evidence_auth",), ("evidence_subject",),
+        ("evidence_subject_documents_ignored",), ("evidence_auth_documents_ignored",), ("evidence_subject",),
     ]
     assert {b"one", b"two"} <= {path.read_bytes() for path in _objects(config)}
     diagnostics = caplog.text + str(_rows(config, "SELECT * FROM Exceptions"))
     for private in ("owner@example.invalid", "private-body-canary", "private-subject-canary"):
         assert private not in diagnostics
+
+
+def test_reset_replay_does_not_consume_new_recurring_invoice(configured_poll):
+    config = paid_config(configured_poll)
+    seed_paid(config, "A")
+    original = paid_mail("PAID Synthetic Office 1")
+    assert _poll(config, FakeMailbox({1: original})).non_ledger == 1
+    seed_paid(config, "B")
+    replay = _poll(config, FakeMailbox({10: original}, uidvalidity=8))
+    assert (replay.exceptions, replay.non_ledger) == (1, 0)
+    assert _rows(config, "SELECT category FROM Exceptions") == [("evidence_duplicate",)]
+    fresh = paid_mail("PAID Synthetic Office 1 2026-12-03")
+    assert _poll(config, FakeMailbox({11: fresh}, uidvalidity=8)).non_ledger == 1
+    assert _rows(config, "SELECT payment_state FROM Payments") == [("owner-evidenced",)] * 2
 
 
 def test_paid_reset_and_ordinary_mail(configured_poll):

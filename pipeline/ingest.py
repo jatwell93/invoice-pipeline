@@ -500,6 +500,17 @@ class IngestStore:
             (message_row_id,),
         )}
 
+    def previous_epoch_payment(self, epoch: _Epoch, message_hash: str) -> bool:
+        rows = self.connection.execute(
+            "SELECT p.provenance_json FROM IngestMessages m "
+            "JOIN IngestAttachments a ON a.message_row_id = m.id "
+            "JOIN Processing p ON p.content_hash = a.content_hash "
+            "WHERE m.account = ? AND m.folder = ? AND m.uidvalidity != ? "
+            "AND a.part_path = ? AND p.kind = 'payment_evidence' AND p.state = 'non_ledger'",
+            (epoch.account, epoch.folder, epoch.uidvalidity, EVIDENCE_PART),
+        )
+        return any(json.loads(row[0]).get("message_hash") == message_hash for row in rows)
+
     def image_write_failed(self, attachment_id: int, *, run_id: int, now: str) -> None:
         with self.connection:
             self.connection.execute(
@@ -627,7 +638,9 @@ class _Producing:
         headers = scan.message
         candidates = scan.items
         images = scan.evidence_images
+        message_hash = None
         if images is not None:
+            message_hash = sha256(message.raw).hexdigest()
             identity = self.identity(message.uid, EVIDENCE_PART)
             try:
                 outcome = parse_evidence(headers, self.config.owner_allowlist, self.config.authserv_id, self.packs)
@@ -637,6 +650,11 @@ class _Producing:
                 outcome = "evidence_auth"
             if scan.malformed or outcome is None:
                 outcome = "evidence_subject"
+            if isinstance(outcome, str):
+                if scan.ignored_documents:
+                    outcome += "_documents_ignored"
+            elif self.store.previous_epoch_payment(self.epoch, message_hash):
+                outcome = "evidence_duplicate"
             data = manifest_bytes(identity, outcome, images)
             candidates = (AttachmentCandidate(EVIDENCE_PART, ".json", data),)
             headers = None
@@ -669,7 +687,7 @@ class _Producing:
                 )
                 self._metadata_exception(occurrence, changed=True)
             else:
-                self.settle_item(message.uid, item, attachment_id, hashes[item.part_path], images)
+                self.settle_item(message.uid, item, attachment_id, hashes[item.part_path], images, message_hash)
             self.run.fire("after_settle")
         if scan.malformed and images is None:
             attachment_id, settled, state, _ = states["message"]
@@ -686,7 +704,7 @@ class _Producing:
 
     def settle_item(
         self, uid: int, item: AttachmentCandidate, attachment_id: int, content_hash: str,
-        images: tuple[bytes, ...] | None,
+        images: tuple[bytes, ...] | None, message_hash: str | None,
     ) -> None:
         identity = self.identity(uid, item.part_path)
         if images is None:
@@ -700,7 +718,7 @@ class _Producing:
                 self.store.image_write_failed(attachment_id, run_id=self.run.run_id, now=self.run.now())
                 self.counted.add(attachment_id)
                 return
-            result = ExtractionResult(True, "payment_evidence")
+            result = ExtractionResult(True, "payment_evidence", provenance={"message_hash": message_hash})
         # Ledger.process commits internally. Never wrap it in the occurrence transaction.
         disposition = self.ledger.process(result, item.data, source_identity=identity)
         self.run.fire("after_ledger")
