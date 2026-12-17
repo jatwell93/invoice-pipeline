@@ -15,6 +15,20 @@ from tests.synthetic import (
 ODS_BYTES = b"PK\x03\x04 synthetic ods"
 XLSX_BYTES = b"PK\x03\x04 synthetic xlsx"
 
+
+def test_paid_scan_is_one_logical_item_with_ordered_opaque_images():
+    msg = EmailMessage()
+    msg["Subject"] = "pAiDUP"
+    msg.set_content("synthetic")
+    msg.add_attachment(b"one", maintype="image", subtype="png", disposition="inline")
+    msg.add_attachment(PDF_BYTES, maintype="application", subtype="pdf")
+    msg.add_attachment(b"two", maintype="image", subtype="jpeg", filename="anything.pdf")
+    scan = scan_message(msg.as_bytes())
+    assert scan.items == () and scan.evidence_images == (b"one", b"two")
+    assert scan_message(b"Subject: PAID\n\n").evidence_images == ()
+    msg.replace_header("Subject", "Re: PAID")
+    assert scan_message(msg.as_bytes()).evidence_images is None
+
 NO_BOUNDARY = (
     b"From: billing@synthetic-supplier.example.invalid\r\n"
     b"Content-Type: multipart/mixed; boundary=missing-boundary\r\n"

@@ -165,6 +165,32 @@ def test_a3_sheet_matches_the_agreed_layout_and_ledger_cents(ledger, tmp_path):
     )
 
 
+def test_paid_poll_places_owner_and_conflict_in_payrun(tmp_path, monkeypatch):
+    from tests.test_ingest import (
+        FakeMailbox,
+        _poll,
+        make_config,
+        open_ledger,
+        paid_config,
+        paid_mail,
+        seed_paid,
+    )
+
+    config = paid_config(make_config(tmp_path))
+    monkeypatch.setattr("pipeline.ingest.load_packs", lambda: [
+        {"id": "synthetic-vendor", "match_names": ["Synthetic Office"]},
+    ])
+    seed_paid(config, "A", "B")
+    report = _poll(config, FakeMailbox({1: paid_mail(), 2: paid_mail("PAID Synthetic Office 2 B")}))
+    assert (report.non_ledger, report.exceptions) == (1, 1)
+    with closing(open_ledger(config)) as opened:
+        view = read_sheet(run(opened, tmp_path / "out").path)
+    assert view.lines["A"].block == "awaiting_bank"
+    assert view.lines["B"].block == "check_first"
+    assert view.lines["B"].values["Why"] == "Overdue; Disputed"
+    assert not recommended(view)
+
+
 def test_bank_settlement_removes_evidence_from_next_payrun(ledger, tmp_path):
     for number, state in [("OWNER", "owner-evidenced"), ("DOUBT", "disputed")]:
         invoice = add_invoice(ledger, number, 10000, date(2027, 1, 15))

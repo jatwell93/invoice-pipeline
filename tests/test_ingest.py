@@ -30,7 +30,7 @@ from openpyxl import load_workbook
 from payrun_helpers import add_invoice
 
 from pipeline import extract, ingest
-from pipeline.archive import ArchiveEntry, ArchiveWriter
+from pipeline.archive import ArchiveEntry, ArchiveError, ArchiveWriter
 from pipeline.documents import ExtractionResult
 from pipeline.evidence import Evidence, manifest_bytes
 from pipeline.ingest import (
@@ -418,6 +418,157 @@ def configured_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> IngestCo
     })
     monkeypatch.setattr(ingest, "load_packs", lambda: [synthetic.pack()])
     return make_config(tmp_path)
+
+
+def paid_mail(subject="PAID Synthetic Office 1.00 A", *, images=(), pdf=False, auth="pass"):
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = "owner@example.invalid"
+    message["Authentication-Results"] = f"mx.invalid; dmarc={auth}"
+    message.set_content("private-body-canary")
+    for index, image in enumerate(images):
+        message.add_attachment(image, maintype="image", subtype="png",
+                               disposition="attachment" if index else "inline")
+    if pdf:
+        message.add_attachment(INVOICE, maintype="application", subtype="pdf")
+    return message.as_bytes()
+
+
+def paid_config(config):
+    return replace(config, owner_allowlist=("owner@example.invalid",), authserv_id="mx.invalid")
+
+
+def seed_paid(config, *numbers):
+    with closing(open_ledger(config)) as ledger:
+        for number in numbers:
+            add_invoice(ledger, number, 100, date(2026, 12, 1), supplier="synthetic-vendor")
+
+
+def test_paid_observe_then_produce_balances_and_privacy(configured_poll, monkeypatch, caplog):
+    config = paid_config(configured_poll)
+    messages = {
+        1: paid_mail(), 2: paid_mail("pAiD Synthetic Office 1 B", images=(b"one", b"two"), pdf=True),
+        3: paid_mail("PAIDUP private-subject-canary", pdf=True), 4: paid_mail(auth="fail"),
+        5: b"Subject: PAID Synthetic Office 1 C\r\nFrom: owner@example.invalid\r\n"
+           b"Authentication-Results: mx.invalid; dmarc=pass\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+    }
+    monkeypatch.setattr(ingest, "_extraction_for", lambda *args: pytest.fail("unexpected extraction"))
+    observed = _poll(replace(config, entities=()), FakeMailbox(messages))
+    assert (observed.status, observed.eligible_attachments, observed.malformed_messages) == ("observed", 5, 0)
+    for table in ("Processing", "Payments", "IngestMessages", "IngestAttachments", "Exceptions"):
+        assert _rows(config, f"SELECT COUNT(*) FROM {table}") == [(0,)]
+    assert not _objects(config)
+    seed_paid(config, "A", "B", "C")
+    with caplog.at_level(logging.INFO):
+        report = _poll(config, FakeMailbox(messages))
+    assert (report.non_ledger, report.exceptions, report.documents_archived, _partition(report)) == (2, 3, 5, (5, 5))
+    assert _rows(config, "SELECT DISTINCT part_path, settled FROM IngestAttachments") == [("evidence", 1)]
+    assert _rows(config, "SELECT category FROM Exceptions ORDER BY rowid") == [
+        ("evidence_subject",), ("evidence_auth",), ("evidence_subject",),
+    ]
+    assert {b"one", b"two"} <= {path.read_bytes() for path in _objects(config)}
+    diagnostics = caplog.text + str(_rows(config, "SELECT * FROM Exceptions"))
+    for private in ("owner@example.invalid", "private-body-canary", "private-subject-canary"):
+        assert private not in diagnostics
+
+
+def test_paid_reset_and_ordinary_mail(configured_poll):
+    config = paid_config(configured_poll)
+    seed_paid(config, "A")
+    messages = {11: paid_mail(images=(b"shared",)), 12: paid_mail("Fwd: PAID", pdf=True)}
+    report = _poll(config, FakeMailbox(messages))
+    assert (report.non_ledger, report.ledgered, _partition(report)) == (1, 1, (2, 2))
+    assert _counts(_poll(config, FakeMailbox(messages))) == dict.fromkeys(COUNT_KEYS, 0)
+    reset = _poll(config, FakeMailbox({11: messages[11]}, uidvalidity=8))
+    assert (reset.exceptions, _partition(reset)) == (1, (1, 1))
+    assert _rows(config, "SELECT category FROM Exceptions") == [("evidence_duplicate",)]
+    assert _rows(config, "SELECT payment_state FROM Payments") == [("owner-evidenced",)]
+    assert _rows(config, "SELECT COUNT(DISTINCT content_hash) FROM IngestAttachments WHERE part_path='evidence'") == [(2,)]
+    assert sum(path.read_bytes() == b"shared" for path in _objects(config)) == 1
+
+
+@pytest.mark.parametrize("window", ["after_record", "after_image", "after_archive", "after_ledger", "after_settle"])
+def test_paid_occurrence_hash_and_restart(configured_poll, monkeypatch, window):
+    config = paid_config(configured_poll)
+    seed_paid(config, "A")
+    mail = FakeMailbox({101: paid_mail(images=(b"opaque",))})
+    identity = ingest.source_identity(config.account_tag, mail.folder, 7, 101, "evidence")
+    data = manifest_bytes(identity, Evidence("synthetic-vendor", 100, None, "A"), (b"opaque",))
+    digest = sha256(data).hexdigest()
+    record = ingest.IngestStore.record_message
+    recorded = []
+
+    def capture(store, **kwargs):
+        [(path, _, content_hash)] = kwargs["items"]
+        recorded.append((path, content_hash))
+        return record(store, **kwargs)
+
+    monkeypatch.setattr(ingest.IngestStore, "record_message", capture)
+    with monkeypatch.context() as patch:
+        if window == "after_archive":
+            process = Ledger.process
+
+            def crash(ledger, *args, **kwargs):
+                return process(ledger, *args, **kwargs, simulate_crash_after_archive=True)
+
+            patch.setattr(Ledger, "process", crash)
+        with pytest.raises(CrashSimulation):
+            _poll(config, mail, _at(window))
+    assert recorded == [("evidence", digest)]
+    assert _rows(config, "SELECT content_hash FROM IngestAttachments") == [(digest,)]
+    if window == "after_archive":
+        assert _rows(config, "SELECT document_id FROM IngestAttachments") == [(None,)]
+    retry = FakeMailbox(mail.messages if window in ("after_record", "after_image") else {})
+    report = _poll(config, retry)
+    assert report.pending_after_run == 0 and report.exceptions == 0
+    assert report.non_ledger == int(window != "after_settle")
+    assert bool(retry.fetch_calls) == (window in ("after_record", "after_image"))
+    assert set(recorded) == {("evidence", digest)}
+    assert _rows(config, "SELECT source_identity, content_hash FROM Processing WHERE kind='payment_evidence'") == [
+        (identity, digest),
+    ]
+    assert ArchiveWriter(config.archive_dir).read(ArchiveWriter.reference_for(digest)) == data
+    assert _counts(_poll(config, FakeMailbox(mail.messages))) == dict.fromkeys(COUNT_KEYS, 0)
+    assert _rows(config, "SELECT payment_state FROM Payments") == [("owner-evidenced",)]
+
+
+def test_paid_retry_cannot_replace_recorded_rejection(configured_poll):
+    seed_paid(configured_poll, "A")
+    messages = {1: paid_mail()}
+    with pytest.raises(CrashSimulation):
+        _poll(configured_poll, FakeMailbox(messages), _at("after_record"))
+    recorded = _rows(configured_poll, "SELECT content_hash FROM IngestAttachments")
+    report = _poll(paid_config(configured_poll), FakeMailbox(messages))
+    assert (report.exceptions, _partition(report)) == (1, (1, 1))
+    assert _rows(configured_poll, "SELECT content_hash FROM IngestAttachments") == recorded
+    assert _rows(configured_poll, "SELECT category FROM Exceptions") == [("source_identity_changed",)]
+    assert not _rows(configured_poll, "SELECT * FROM Payments")
+
+
+def test_paid_image_failure_keeps_occurrence_retryable(configured_poll, monkeypatch):
+    config = paid_config(configured_poll)
+    seed_paid(config, "A")
+    messages = {1: paid_mail(images=(b"image",))}
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise ArchiveError("private-error-canary")
+
+        patch.setattr(ArchiveWriter, "write", fail)
+        report = _poll(config, FakeMailbox(messages))
+    assert (report.retryable_failures, report.pending_after_run, _partition(report)) == (1, 1, (1, 1))
+    assert not _rows(config, "SELECT * FROM Processing WHERE kind='payment_evidence'")
+    assert _rows(config, "SELECT category, settled FROM IngestAttachments") == [("archive_write_failed", 0)]
+    assert _poll(config, FakeMailbox(messages)).non_ledger == 1
+
+
+def test_paid_vanished_before_manifest(configured_poll):
+    config = paid_config(configured_poll)
+    with pytest.raises(CrashSimulation):
+        _poll(config, FakeMailbox({1: paid_mail(images=(b"image",))}), _at("after_image"))
+    report = _poll(config, FakeMailbox())
+    assert (report.exceptions, _partition(report)) == (1, (1, 1))
+    assert _rows(config, "SELECT category FROM Exceptions") == [("source_unavailable",)]
+    assert not _rows(config, "SELECT * FROM Payments")
 
 
 def _mail(data: bytes = INVOICE) -> bytes:

@@ -36,11 +36,18 @@ class AttachmentScan:
     items: tuple[AttachmentCandidate, ...]
     malformed: bool
     message: EmailMessage | None
+    evidence_images: tuple[bytes, ...] | None = None
+
+    @property
+    def eligible_count(self) -> int:
+        return 1 if self.evidence_images is not None else len(self.items)
 
 
 def scan_message(raw: bytes) -> AttachmentScan:
     try:
         root = BytesParser(policy=policy.default).parsebytes(raw)
+        paid = any(subject[:4].lower() == "paid" for subject in root.get_all("Subject", []))
+        images = []
         items: list[AttachmentCandidate] = []
         malformed = False
 
@@ -56,12 +63,16 @@ def scan_message(raw: bytes) -> AttachmentScan:
                 for index, child in enumerate(part.iter_parts(), 1):
                     visit(child, f"{path}.{index}" if path else str(index), depth + 1)
                 return
+            if paid:
+                if part.get_content_maintype() == "image":
+                    images.append(_payload_bytes(part))
+                return
             suffix = _suffix(part)
             if suffix is not None:
                 items.append(AttachmentCandidate(part_path=path or "1", suffix=suffix, data=_payload_bytes(part)))
 
         visit(root, "", 0)
-        return AttachmentScan(tuple(items), malformed, root)
+        return AttachmentScan(tuple(items), malformed, root, tuple(images) if paid else None)
     except Exception as exc:
         LOGGER.warning("attachment scan failed error_type=%s", type(exc).__name__)
         return AttachmentScan((), True, None)
