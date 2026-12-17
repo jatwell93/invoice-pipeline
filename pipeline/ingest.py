@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Callable, Iterable, Iterator
@@ -31,6 +32,7 @@ from .attachments import (
 )
 from .documents import ExceptionResult, ExtractionResult
 from .entities import valid_abn
+from .evidence import EvidenceError, manifest_bytes, parse_evidence
 from .ledger import TERMINAL_STATES, CrashSimulation, Disposition, Ledger
 from .mailbox import FetchedMessage, ImapMailbox, MailboxError
 from .mailbox import Mailbox as MailboxTransport
@@ -61,6 +63,8 @@ class IngestConfig:
     ledger_db: Path = Path()
     archive_dir: Path = Path()
     entities: tuple[dict[str, Any], ...] = ()
+    owner_allowlist: tuple[str, ...] = field(default=(), repr=False)
+    authserv_id: str | None = None
 
     @property
     def account(self) -> str:
@@ -173,6 +177,17 @@ def load_config(path: str | Path) -> IngestConfig:
     if since is None:
         raise ConfigError(CONFIG_INVALID)
     entities = _entities(data.get("entities"))
+    owners = data.get("owner_allowlist", [])
+    provider = data.get("authserv_id")
+    if not isinstance(owners, list) or any(
+        not isinstance(owner, str) or not re.fullmatch(r"[^@\s<>,;]+@[a-zA-Z0-9.-]+", owner)
+        for owner in owners
+    ):
+        raise ConfigError(CONFIG_INVALID)
+    if provider is not None and (
+        not isinstance(provider, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", provider)
+    ):
+        raise ConfigError(CONFIG_INVALID)
 
     host = data.get("host", "imap.gmail.com")
     if not isinstance(host, str) or not host:
@@ -209,6 +224,8 @@ def load_config(path: str | Path) -> IngestConfig:
         ledger_db=ledger_db,
         archive_dir=archive_dir,
         entities=entities,
+        owner_allowlist=tuple(owners),
+        authserv_id=provider,
     )
 
 
@@ -217,7 +234,8 @@ COUNT_KEYS: Final = (
     "documents_archived", "ledgered", "non_ledger", "exceptions", "retryable_failures",
     "recovered", "pending_after_run",
 )
-CRASH_WINDOWS: Final = ("after_fetch", "after_record", "after_ledger", "after_settle")
+CRASH_WINDOWS: Final = ("after_fetch", "after_record", "after_image", "after_ledger", "after_settle")
+EVIDENCE_PART = "evidence"
 _DISPOSITION_COUNT: Final = {
     "ledgered": "ledgered", "non_ledger": "non_ledger",
     "exception": "exceptions", "retryable_failure": "retryable_failures",
@@ -476,11 +494,31 @@ class IngestStore:
             self.checkpoint_run(run_id, counts=counts, cursor_after=cursor_after)
         return message_id
 
-    def attachment_states(self, message_row_id: int) -> dict[str, tuple[int, bool, str]]:
-        return {row[0]: (row[1], bool(row[2]), row[3]) for row in self.connection.execute(
-            "SELECT part_path, id, settled, state FROM IngestAttachments WHERE message_row_id = ?",
+    def attachment_states(self, message_row_id: int) -> dict[str, tuple[int, bool, str, str | None]]:
+        return {row[0]: (row[1], bool(row[2]), row[3], row[4]) for row in self.connection.execute(
+            "SELECT part_path, id, settled, state, content_hash FROM IngestAttachments WHERE message_row_id = ?",
             (message_row_id,),
         )}
+
+    def previous_epoch_payment(self, epoch: _Epoch, message_hash: str) -> bool:
+        rows = self.connection.execute(
+            "SELECT p.provenance_json FROM IngestMessages m "
+            "JOIN IngestAttachments a ON a.message_row_id = m.id "
+            "JOIN Processing p ON p.content_hash = a.content_hash "
+            "WHERE m.account = ? AND m.folder = ? AND m.uidvalidity != ? "
+            "AND a.part_path = ? AND p.kind = 'payment_evidence' AND p.state = 'non_ledger'",
+            (epoch.account, epoch.folder, epoch.uidvalidity, EVIDENCE_PART),
+        )
+        return any(json.loads(row[0]).get("message_hash") == message_hash for row in rows)
+
+    def image_write_failed(self, attachment_id: int, *, run_id: int, now: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE IngestAttachments SET state = 'retryable_failure', category = 'archive_write_failed', "
+                "attempts = attempts + 1, updated_at = ?, last_run_id = ? WHERE id = ?",
+                (now, run_id, attachment_id),
+            )
+            self.count_disposition(run_id, EVIDENCE_PART, "retryable_failure")
 
     def open_occurrences(self, epoch: _Epoch, *, uid: int | None = None) -> list[_Occurrence]:
         """Resolve open occurrences to live canonical documents, preferring the recorded ID."""
@@ -598,9 +636,31 @@ class _Producing:
     def handle_message(self, message: FetchedMessage) -> None:
         scan = scan_message(message.raw)
         headers = scan.message
-        hashes = {item.part_path: sha256(item.data).hexdigest() for item in scan.items}
-        items: list[_Item] = [(item.part_path, item.suffix, hashes[item.part_path]) for item in scan.items]
-        if scan.malformed:
+        candidates = scan.items
+        images = scan.evidence_images
+        message_hash = None
+        if images is not None:
+            message_hash = sha256(message.raw).hexdigest()
+            identity = self.identity(message.uid, EVIDENCE_PART)
+            try:
+                outcome = parse_evidence(headers, self.config.owner_allowlist, self.config.authserv_id, self.packs)
+            except EvidenceError as exc:
+                outcome = str(exc)
+            except RecursionError:
+                outcome = "evidence_auth"
+            if scan.malformed or outcome is None:
+                outcome = "evidence_subject"
+            if isinstance(outcome, str):
+                if scan.ignored_documents:
+                    outcome += "_documents_ignored"
+            elif self.store.previous_epoch_payment(self.epoch, message_hash):
+                outcome = "evidence_duplicate"
+            data = manifest_bytes(identity, outcome, images)
+            candidates = (AttachmentCandidate(EVIDENCE_PART, ".json", data),)
+            headers = None
+        hashes = {item.part_path: sha256(item.data).hexdigest() for item in candidates}
+        items: list[_Item] = [(item.part_path, item.suffix, hashes[item.part_path]) for item in candidates]
+        if scan.malformed and images is None:
             items.append(("message", None, None))
         message_id = self.store.record_message(
             account=self.epoch.account, folder=self.epoch.folder, uidvalidity=self.epoch.uidvalidity, uid=message.uid,
@@ -612,18 +672,25 @@ class _Producing:
         )
         self.run.fire("after_record")
         states = self.store.attachment_states(message_id)
-        for item in scan.items:
-            attachment_id, settled, state = states[item.part_path]
+        for item in candidates:
+            attachment_id, settled, state, recorded_hash = states[item.part_path]
             if attachment_id in self.counted:
                 continue
             if settled:
                 with self.store.connection:
                     self.store.count_disposition(self.run.run_id, item.part_path, state)
                 continue
-            self.settle_item(message.uid, item, attachment_id, hashes[item.part_path])
+            if images is not None and recorded_hash != hashes[item.part_path]:
+                occurrence = next(
+                    entry for entry in self.store.open_occurrences(self.epoch, uid=message.uid)
+                    if entry.id == attachment_id
+                )
+                self._metadata_exception(occurrence, changed=True)
+            else:
+                self.settle_item(message.uid, item, attachment_id, hashes[item.part_path], images, message_hash)
             self.run.fire("after_settle")
-        if scan.malformed:
-            attachment_id, settled, state = states["message"]
+        if scan.malformed and images is None:
+            attachment_id, settled, state, _ = states["message"]
             if attachment_id not in self.counted:
                 if settled:
                     with self.store.connection:
@@ -632,9 +699,26 @@ class _Producing:
                     self._metadata_exception(_Occurrence(attachment_id, self.epoch.uidvalidity, message.uid, "message"))
                     self.run.fire("after_settle")
 
-    def settle_item(self, uid: int, item: AttachmentCandidate, attachment_id: int, content_hash: str) -> None:
-        identity = source_identity(self.config.account_tag, self.epoch.folder, self.epoch.uidvalidity, uid, item.part_path)
-        result = _extraction_for(item, self.packs, self.config.entities)
+    def identity(self, uid: int, part_path: str) -> str:
+        return source_identity(self.config.account_tag, self.epoch.folder, self.epoch.uidvalidity, uid, part_path)
+
+    def settle_item(
+        self, uid: int, item: AttachmentCandidate, attachment_id: int, content_hash: str,
+        images: tuple[bytes, ...] | None, message_hash: str | None,
+    ) -> None:
+        identity = self.identity(uid, item.part_path)
+        if images is None:
+            result = _extraction_for(item, self.packs, self.config.entities)
+        else:
+            try:
+                for image in images:
+                    self.ledger.archive.write(image)
+                    self.run.fire("after_image")
+            except ArchiveError:
+                self.store.image_write_failed(attachment_id, run_id=self.run.run_id, now=self.run.now())
+                self.counted.add(attachment_id)
+                return
+            result = ExtractionResult(True, "payment_evidence", provenance={"message_hash": message_hash})
         # Ledger.process commits internally. Never wrap it in the occurrence transaction.
         disposition = self.ledger.process(result, item.data, source_identity=identity)
         self.run.fire("after_ledger")
@@ -671,12 +755,14 @@ class _Producing:
         self.counted.add(occurrence.id)
         return True
 
-    def _metadata_exception(self, occurrence: _Occurrence) -> None:
+    def _metadata_exception(self, occurrence: _Occurrence, *, changed: bool = False) -> None:
         identity = source_identity(
             self.config.account_tag, self.epoch.folder, occurrence.uidvalidity, occurrence.uid, occurrence.part_path,
         )
         malformed = occurrence.part_path == "message"
         category = "message_malformed" if malformed else "source_unavailable"
+        if changed:
+            category = "source_identity_changed"
         retired_id: str | None = None
         with self.store.connection:
             disposition = self.ledger.record_unarchived_source(
@@ -853,8 +939,8 @@ def _scan_mailbox(config: IngestConfig, ledger: Ledger, mailbox: Mailbox, run: _
                 with store.connection:
                     counts, cursor = store.run_checkpoint(run.run_id)
                     counts["messages_seen"] += 1
-                    counts["eligible_attachments"] += len(scan.items)
-                    counts["malformed_messages"] += int(scan.malformed)
+                    counts["eligible_attachments"] += scan.eligible_count
+                    counts["malformed_messages"] += int(scan.malformed and scan.evidence_images is None)
                     store.checkpoint_run(run.run_id, counts=counts, cursor_after=cursor)
             run.fire("after_fetch")
             if message is None and mailbox.uid_exists(uid):

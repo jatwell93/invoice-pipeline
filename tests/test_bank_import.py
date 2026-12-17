@@ -1,8 +1,11 @@
 """Replay and rejection contracts for the assumed NAB format, using synthetic bytes."""
 
 import sqlite3
+from contextlib import closing
+from datetime import date
 
 import pytest
+from payrun_helpers import add_invoice, add_payment
 
 from pipeline.bank import allocate_selected, import_nab_csv
 from pipeline.ledger import Ledger
@@ -20,6 +23,42 @@ def snapshot(ledger):
         table: [tuple(row) for row in ledger.connection.execute(f"SELECT * FROM {table}")]
         for table in ("BankTransactions", "Payments", "PaymentAllocations", "Exceptions")
     }
+
+
+@pytest.mark.parametrize("state", ["owner-evidenced", "disputed", "OWNER_EVIDENCED", "Disputed"])
+def test_exact_bank_match_ignores_evidence_but_counts_prior_settlement(tmp_path, state):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        invoice = add_invoice(ledger, "TEST-7", 200, date(2026, 11, 1))
+        add_payment(ledger, invoice, 200, state)
+        add_payment(ledger, invoice, 77, "bank-confirmed")
+        data = HEADER + TRANSFER
+        [result] = submit(ledger, data, entity="store-a")
+        assert result.status == "allocated"
+        before = snapshot(ledger)
+        assert submit(ledger, data, entity="store-a") == [result]
+        assert snapshot(ledger) == before
+
+
+def test_group_bank_match_settles_only_remaining_balances_despite_evidence(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        first = add_invoice(ledger, "A1", 100, date(2026, 11, 1))
+        second = add_invoice(ledger, "A2", 73, date(2026, 11, 1))
+        add_payment(ledger, first, 100, "owner-evidenced")
+        add_payment(ledger, first, 50, "bank-confirmed")
+        add_payment(ledger, second, 73, "disputed")
+        data = HEADER + TRANSFER
+        [result] = submit(ledger, data, entity="store-a")
+        assert result.status == "bank_unmatched"
+        selected = allocate_selected(ledger, result.transaction_id, [first, second])
+        assert selected.status == "allocated"
+        rows = ledger.connection.execute(
+            "SELECT a.invoice_id, a.amount_cents FROM PaymentAllocations a "
+            "JOIN BankTransactions b ON b.payment_id = a.payment_id",
+        )
+        assert sorted(map(tuple, rows)) == sorted([(first, 50), (second, 73)])
+        before = snapshot(ledger)
+        submit(ledger, data, entity="store-a")
+        assert snapshot(ledger) == before
 
 
 def test_import_identity_and_replay_after_reopen(tmp_path):

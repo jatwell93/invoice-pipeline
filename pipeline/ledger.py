@@ -25,6 +25,7 @@ from typing import Any
 
 from .archive import ArchiveError, ArchiveWriter
 from .documents import ExceptionResult, ExtractionResult
+from .evidence import Evidence, read_manifest, resolve_evidence
 from .fred import compare_fred
 from .money import parse_money
 from .statements import reconcile, statement_balance
@@ -654,23 +655,34 @@ class Ledger:
             entry = self.archive.write(data, source_name=original_name)
         except ArchiveError:
             return self._set_retryable(document_id, "archive_write_failed")
-        timestamp = _now()
-        self.connection.execute(
-            "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? WHERE document_id = ?",
-            (entry.reference, timestamp, document_id),
-        )
-        self._record_state(document_id, "archived")
-        self.connection.commit()
+        self._link_archive(document_id, entry.content_hash, entry.reference)
         if simulate_crash_after_archive:
             raise CrashSimulation("crash_after_archive")
         return None
 
+    def _link_archive(self, document_id: str, content_hash: str, reference: str) -> None:
+        with self.connection:
+            updated = self.connection.execute(
+                "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? "
+                "WHERE document_id = ? AND content_hash = ? AND archive_reference IS NULL "
+                "AND state IN ('discovered','retryable_failure')",
+                (reference, _now(), document_id, content_hash),
+            )
+            if updated.rowcount:
+                self._record_state(document_id, "archived")
+
     def _set_retryable(self, document_id: str, category: str) -> Disposition:
         timestamp = _now()
-        self.connection.execute(
-            "UPDATE Processing SET state = 'retryable_failure', error_category = ?, attempts = attempts + 1, updated_at = ? WHERE document_id = ?",
+        updated = self.connection.execute(
+            "UPDATE Processing SET state = 'retryable_failure', error_category = ?, attempts = attempts + 1, "
+            "updated_at = ? WHERE document_id = ? AND state IN ('discovered','archived','retryable_failure')",
             (_safe_category(category, "retryable_failure"), timestamp, document_id),
         )
+        if not updated.rowcount:
+            self.connection.commit()
+            return self._disposition_from_row(self.connection.execute(
+                "SELECT * FROM Processing WHERE document_id = ?", (document_id,),
+            ).fetchone())
         self._record_state(document_id, "retryable_failure")
         self.connection.commit()
         LOGGER.warning("ledger retryable failure document_id=%s category=%s", document_id, _safe_category(category, "retryable_failure"))
@@ -688,22 +700,46 @@ class Ledger:
             return self._disposition_from_row(row)
         if not row["archive_reference"]:
             return self._set_retryable(document_id, "archive_missing")
+        outcome = None
         try:
-            self.archive.read(row["archive_reference"])
+            data = self.archive.read(row["archive_reference"])
+            if row["kind"] == "payment_evidence":
+                if row["archive_reference"] != self.archive.reference_for(row["content_hash"]):
+                    raise ArchiveError("archive_integrity_failed")
+                outcome = read_manifest(self.archive, row["source_identity"], data)
         except ArchiveError:
             return self._set_retryable(document_id, "archive_integrity_failed")
 
         try:
             with self.connection:
-                result = ExtractionResult(
-                    bool(row["accepted"]), row["kind"] or "other",
-                    _load_json(row["fields_json"], {}),
-                    _load_json(row["provenance_json"], {}),
-                    exceptions=[ExceptionResult(code) for code in _load_json(row["exceptions_json"], [])],
-                )
+                if outcome is not None:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                    current = self.connection.execute(
+                        "SELECT * FROM Processing WHERE document_id = ?", (document_id,),
+                    ).fetchone()
+                    if current["state"] in TERMINAL_STATES:
+                        return self._disposition_from_row(current)
+                    self.connection.execute("SAVEPOINT evidence_effects")
+                    try:
+                        if any(current[key] != row[key] for key in ("source_identity", "content_hash", "archive_reference", "kind")):
+                            raise ValueError("evidence_source_changed")
+                        disposition = self._write_evidence(current, outcome)
+                    except (ValueError, TypeError):
+                        self.connection.execute("ROLLBACK TO evidence_effects")
+                        category = "evidence_invalid_data"
+                        self._insert_exception(current, category, retryable=False)
+                        disposition = Disposition(document_id, "exception", current["archive_reference"], category)
+                    self.connection.execute("RELEASE evidence_effects")
+                else:
+                    result = ExtractionResult(
+                        bool(row["accepted"]), row["kind"] or "other",
+                        _load_json(row["fields_json"], {}),
+                        _load_json(row["provenance_json"], {}),
+                        exceptions=[ExceptionResult(code) for code in _load_json(row["exceptions_json"], [])],
+                    )
+                    disposition = self._write_terminal(row, result)
                 if fail_terminal_write:
                     raise CrashSimulation("terminal_write_failure")
-                disposition = self._write_terminal(row, result)
                 self.connection.execute(
                     "UPDATE Processing SET state = ?, updated_at = ?, error_category = ? WHERE document_id = ?",
                     (disposition.state, _now(), disposition.category, document_id),
@@ -717,8 +753,35 @@ class Ledger:
             raise
         except (sqlite3.Error, ValueError, TypeError) as exc:
             self.connection.rollback()
-            category = _safe_category(str(exc), "terminal_write_failed")
+            category = "terminal_write_failed" if outcome is not None else _safe_category(str(exc), "terminal_write_failed")
             return self._set_retryable(document_id, category)
+
+    def _write_evidence(self, row: sqlite3.Row, outcome: Evidence | str) -> Disposition:
+        if isinstance(outcome, str):
+            category = outcome
+        else:
+            resolution = resolve_evidence(self.connection, outcome)
+            category = resolution.rejection
+            disputed = resolution.dispute_ids
+            if resolution.allocations or disputed:
+                payment_id = self.create_payment(
+                    payment_identity=row["source_identity"], amount_cents=outcome.total_cents,
+                    payment_date=outcome.paid_on, reference=outcome.ref,
+                    source_identity=row["source_identity"], content_hash=row["content_hash"],
+                    archive_reference=row["archive_reference"],
+                    payment_state="disputed" if disputed else "owner-evidenced", commit=False,
+                )
+                for invoice_id, cents in resolution.allocations:
+                    self.allocate_payment(payment_id, invoice_id, amount_cents=cents, commit=False)
+                for invoice_id in disputed:
+                    self.allocate_payment(
+                        payment_id, invoice_id, amount_cents=outcome.total_cents if len(disputed) == 1 else 0,
+                        commit=False,
+                    )
+        if category:
+            self._insert_exception(row, category, retryable=False)
+            return Disposition(row["document_id"], "exception", row["archive_reference"], category)
+        return Disposition(row["document_id"], "non_ledger", row["archive_reference"])
 
     def _write_terminal(self, row: sqlite3.Row, result: ExtractionResult) -> Disposition:
         if not result.accepted:
@@ -743,7 +806,7 @@ class Ledger:
                 category = _safe_category(str(exc), "invalid_statement")
                 self._insert_exception(row, category, retryable=False)
                 return Disposition(row["document_id"], "exception", row["archive_reference"], category)
-        elif result.kind not in {"remittance", "reminder", "proforma", "payment_evidence", "other", "fred_report"}:
+        elif result.kind not in {"remittance", "reminder", "proforma", "other", "fred_report"}:
             category = _safe_category("unsupported_document", "unsupported_document")
             self._insert_exception(row, category, retryable=False)
             return Disposition(row["document_id"], "exception", row["archive_reference"], category)
@@ -985,19 +1048,14 @@ class Ledger:
             content_hash = row["content_hash"]
             if not re.fullmatch(r"[0-9a-f]{64}", content_hash):
                 continue
-            reference = f"objects/{content_hash[:2]}/{content_hash}"
+            reference = self.archive.reference_for(content_hash)
             try:
                 self.archive.read(reference)
             except ArchiveError as exc:
                 if isinstance(getattr(exc, "__cause__", None), FileNotFoundError):
                     continue
                 raise
-            with self.connection:
-                self.connection.execute(
-                    "UPDATE Processing SET archive_reference = ?, state = 'archived', updated_at = ? WHERE document_id = ?",
-                    (reference, _now(), row["document_id"]),
-                )
-                self._record_state(row["document_id"], "archived")
+            self._link_archive(row["document_id"], content_hash, reference)
 
     def recover(self, *, archived_only: bool = False, adopt_unlinked: bool = False) -> list[Disposition]:
         """Resume archived/retryable work using only archive references."""
