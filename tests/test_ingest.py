@@ -27,10 +27,12 @@ from typing import Any, Literal
 
 import pytest
 from openpyxl import load_workbook
+from payrun_helpers import add_invoice
 
 from pipeline import extract, ingest
 from pipeline.archive import ArchiveEntry, ArchiveWriter
 from pipeline.documents import ExtractionResult
+from pipeline.evidence import Evidence, manifest_bytes
 from pipeline.ingest import (
     COUNT_KEYS,
     ConfigError,
@@ -853,6 +855,46 @@ def test_crash_at_each_window_converges_on_the_next_poll(
         "documents_archived": 2 - retry_archives,
     }
     assert _counts(_poll(config, FakeMailbox(messages))) == dict.fromkeys(COUNT_KEYS, 0)
+
+
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("rejected", [True, False])
+def test_recover_evidence_without_fetch(configured_poll, monkeypatch, linked, rejected):
+    config = configured_poll
+    with pytest.raises(CrashSimulation):
+        _poll(config, FakeMailbox({101: _mail()}), _at("after_record"))
+    identity = ingest.source_identity(config.account_tag, config.folder or "INBOX", 7, 101, "evidence")
+    outcome = "evidence_auth" if rejected else Evidence("acme", 100, None, "A")
+    data = manifest_bytes(identity, outcome, ())
+    with closing(open_ledger(config)) as ledger:
+        add_invoice(ledger, "A", 100, date(2026, 12, 1))
+        with ledger.connection:
+            ledger.connection.execute(
+                "UPDATE IngestAttachments SET part_path = 'evidence', content_hash = ?",
+                (sha256(data).hexdigest(),),
+            )
+        if not linked:
+            write = ledger.archive.write
+
+            def interrupt(*args, **kwargs):
+                write(*args, **kwargs)
+                raise CrashSimulation("installed")
+
+            monkeypatch.setattr(ledger.archive, "write", interrupt)
+        with pytest.raises(CrashSimulation):
+            ledger.process(ExtractionResult(True, "payment_evidence"), data,
+                           source_identity=identity, simulate_crash_after_archive=True)
+    mailbox = FakeMailbox()
+    report = _poll(config, mailbox)
+    assert (report.recovered, report.exceptions, report.non_ledger) == (1, int(rejected), int(not rejected))
+    assert _partition(report) == (1, 1)
+    assert _poll(config, mailbox).recovered == 0
+    assert not mailbox.fetch_calls
+    assert _rows(config, "SELECT state, settled FROM IngestAttachments") == [
+        ("exception" if rejected else "non_ledger", 1),
+    ]
+    assert _rows(config, "SELECT payment_state FROM Payments") == ([] if rejected else [("owner-evidenced",)])
+    assert _rows(config, "SELECT category FROM Exceptions") == ([("evidence_auth",)] if rejected else [])
 
 
 @pytest.mark.parametrize("archive_linked", [False, True])

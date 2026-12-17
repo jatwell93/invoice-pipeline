@@ -2,18 +2,209 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from contextlib import closing
 from datetime import date
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from payrun_helpers import add_invoice
 
+from pipeline import ledger as ledger_module
 from pipeline.archive import ArchiveError, ArchiveWriter
+from pipeline.bank import import_nab_csv
 from pipeline.documents import ExceptionResult, ExtractionResult
+from pipeline.evidence import Evidence, manifest_bytes
 from pipeline.ledger import CrashSimulation, Ledger, create_schema
+
+PAID = ExtractionResult(True, "payment_evidence")
+CLAIM = Evidence("acme", 300, date(2026, 2, 1), "A")
+
+
+def test_manifest_order_links_replay_and_duplicate(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        invoice = add_invoice(ledger, "A", 300, CLAIM.paid_on)
+        images = (b"second", b"first", b"second")
+        data = manifest_bytes("mail1", CLAIM, images)
+        assert data == manifest_bytes("mail1", CLAIM, images)
+        assert data != manifest_bytes("mail2", CLAIM, images)
+        entries = [ledger.archive.write(image) for image in images]
+        assert json.loads(data)["images"] == [
+            {"content_hash": entry.content_hash, "archive_reference": entry.reference} for entry in entries
+        ]
+        result = ledger.process(PAID, data, source_identity="mail1")
+        assert result.state == "non_ledger"
+        assert ledger.process(PAID, data, source_identity="mail1") == result
+        duplicate = ledger.process(PAID, manifest_bytes("mail2", CLAIM, ()), source_identity="mail2")
+        assert duplicate.category == "evidence_duplicate"
+        [payment] = ledger.table_rows("Payments")
+        assert payment["payment_state"] == "owner-evidenced"
+        assert payment["source_identity"] == "mail1"
+        assert payment["content_hash"] == sha256(data).hexdigest()
+        assert payment["archive_reference"] == result.archive_reference
+        assert (payment["payment_date"], payment["reference"]) == ("2026-02-01", "A")
+        [allocation] = ledger.table_rows("PaymentAllocations")
+        assert (allocation["invoice_id"], allocation["amount_cents"]) == (invoice, 300)
+        assert len(ledger.table_rows("Exceptions")) == 1
+
+
+@pytest.mark.parametrize("problem", ["missing", "corrupt", "identity", "manifest", "reference", "invalid"])
+def test_evidence_integrity_failure_never_settles(tmp_path, problem):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        add_invoice(ledger, "A", 300, CLAIM.paid_on)
+        data = manifest_bytes("other" if problem == "identity" else "mail", CLAIM, (b"image",))
+        if problem == "invalid":
+            data = b"{}"
+        if problem != "missing":
+            image = ledger.archive.write(b"image")
+            if problem == "corrupt":
+                ledger.archive.path_for(image.reference).write_bytes(b"changed")
+        with pytest.raises(CrashSimulation):
+            ledger.process(PAID, data, source_identity="mail", simulate_crash_after_archive=True)
+        if problem == "manifest":
+            ledger.archive.path_for(ledger.archive.write(data).reference).write_bytes(b"changed")
+        if problem == "reference":
+            with ledger.connection:
+                ledger.connection.execute(
+                    "UPDATE Processing SET archive_reference = ? WHERE source_identity = 'mail'",
+                    (ledger.archive.write(manifest_bytes("mail", CLAIM, ())).reference,),
+                )
+        [result] = ledger.recover()
+        assert result.state == "retryable_failure"
+        assert not ledger.table_rows("Payments") and not ledger.table_rows("Exceptions")
+        if problem == "missing":
+            ledger.archive.write(b"image")
+            assert ledger.recover()[0].state == "non_ledger"
+
+
+def test_evidence_allocation_failure_rolls_back_and_retries(tmp_path, monkeypatch):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        for number, cents in [("A", 100), ("B", 200)]:
+            add_invoice(ledger, number, cents, CLAIM.paid_on)
+        data = manifest_bytes("mail", Evidence("acme", 300, None, None), ())
+        allocate = ledger.allocate_payment
+
+        def fail(*args, **kwargs):
+            allocate(*args, **kwargs)
+            raise sqlite3.OperationalError("interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ledger, "allocate_payment", fail)
+            assert ledger.process(PAID, data, source_identity="mail").state == "retryable_failure"
+        assert not ledger.table_rows("Payments") and not ledger.table_rows("PaymentAllocations")
+        assert not ledger.table_rows("Exceptions")
+        assert ledger.recover()[0].state == "non_ledger"
+        assert len(ledger.table_rows("PaymentAllocations")) == 2
+        assert ledger.recover() == []
+
+
+def test_disputed_evidence_preserves_review_and_bank_eligibility(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        invoice = add_invoice(ledger, "A", 200, CLAIM.paid_on)
+        add_invoice(ledger, "B", 200, CLAIM.paid_on, review_state="unconfirmed")
+        before = ledger.table_rows("Invoices")
+        result = ledger.process(PAID, manifest_bytes("mail", CLAIM, ()), source_identity="mail")
+        assert (result.state, result.category) == ("exception", "evidence_conflict")
+        assert ledger.table_rows("Payments")[0]["payment_state"] == "disputed"
+        assert ledger.table_rows("PaymentAllocations")[0]["invoice_id"] == invoice
+        assert len(ledger.table_rows("Exceptions")) == 1
+        blocked = manifest_bytes("other", Evidence("acme", 300, None, "B"), ())
+        assert ledger.process(PAID, blocked, source_identity="other").category == "evidence_unmatched"
+        assert ledger.table_rows("Invoices") == before
+        assert len(ledger.table_rows("Payments")) == 1
+        assert bank_transfer(ledger).status == "allocated"
+
+
+def bank_transfer(ledger):
+    data = b"Date,Amount,Reference,Type\n01/02/2026,-2.00,A,Transfer\n"
+    return import_nab_csv(ledger, data, account_alias="test", entity_id="store-a")[0]
+
+
+def test_evidence_rechecks_after_competing_bank_commit(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.db"
+    with closing(Ledger(path, tmp_path)) as ledger, closing(Ledger(path, tmp_path)) as bank:
+        add_invoice(ledger, "A", 200, CLAIM.paid_on)
+        read = ledger.archive.read
+
+        def compete(reference):
+            data = read(reference)
+            assert bank_transfer(bank).status == "allocated"
+            return data
+
+        monkeypatch.setattr(ledger.archive, "read", compete)
+        result = ledger.process(PAID, manifest_bytes("mail", CLAIM, ()), source_identity="mail")
+        assert result.category == "evidence_unmatched"
+        assert [row["payment_state"] for row in ledger.table_rows("Payments")] == ["bank-confirmed"]
+
+
+def test_bank_writer_locked_before_candidate_read(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.db"
+    with closing(Ledger(path, tmp_path)) as ledger, closing(Ledger(path, tmp_path)) as bank:
+        add_invoice(ledger, "A", 300, CLAIM.paid_on)
+        bank.connection.execute("PRAGMA busy_timeout = 0")
+        resolve = ledger_module.resolve_evidence
+        checked = []
+
+        def verify_lock(connection, claim):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                bank_transfer(bank)
+            checked.append(True)
+            return resolve(connection, claim)
+
+        monkeypatch.setattr(ledger_module, "resolve_evidence", verify_lock)
+        result = ledger.process(PAID, manifest_bytes("mail", CLAIM, ()), source_identity="mail")
+        assert result.state == "non_ledger" and checked == [True]
+
+
+@pytest.mark.parametrize("window", ["write", "read"])
+def test_competing_recovery_returns_terminal_result_once(tmp_path, monkeypatch, window):
+    path = tmp_path / "ledger.db"
+    with closing(Ledger(path, tmp_path)) as ledger, closing(Ledger(path, tmp_path)) as other:
+        add_invoice(ledger, "A", 300, CLAIM.paid_on)
+        operation = getattr(ledger.archive, window)
+        data = manifest_bytes("mail", CLAIM, ())
+
+        def finish_elsewhere(*args, **kwargs):
+            result = operation(*args, **kwargs)
+            if window == "write":
+                assert other.process(PAID, data, source_identity="mail").state == "non_ledger"
+            else:
+                assert other.recover()[0].state == "non_ledger"
+            return result
+
+        monkeypatch.setattr(ledger.archive, window, finish_elsewhere)
+        result = ledger.process(PAID, data, source_identity="mail")
+        assert result.state == "non_ledger"
+        assert ledger.state_history(result.document_id) == ["discovered", "archived", "non_ledger"]
+        assert len(ledger.table_rows("Payments")) == 1
+        assert not ledger.table_rows("Exceptions")
+
+
+def test_conflicting_group_rolls_back_exception_and_dispute_together(tmp_path):
+    with closing(Ledger(archive=tmp_path)) as ledger:
+        targets = {add_invoice(ledger, number, 100, CLAIM.paid_on) for number in ("B", "C")}
+        statement = ExtractionResult(True, "statement", {
+            "entity_id": "store-a", "supplier_id": "acme", "statement_number": "A",
+            "period_start": date(2026, 2, 1), "period_end": date(2026, 2, 28),
+            "closing_balance_cents": 200,
+            "lines": [{"reference": number, "amount_cents": 100} for number in ("B", "C")],
+        })
+        assert ledger.process(statement, b"statement").state == "non_ledger"
+        with pytest.raises(CrashSimulation):
+            ledger.process(PAID, manifest_bytes("mail", CLAIM, ()), source_identity="mail", fail_terminal_write=True)
+        for table in ("Payments", "PaymentAllocations", "Exceptions"):
+            assert not ledger.table_rows(table)
+        assert ledger.recover()[0].category == "evidence_conflict"
+        [payment] = ledger.table_rows("Payments")
+        assert (payment["amount_cents"], payment["payment_state"]) == (300, "disputed")
+        assert {row["invoice_id"]: row["amount_cents"] for row in ledger.table_rows("PaymentAllocations")} == {
+            target: 0 for target in targets
+        }
+        assert len(ledger.table_rows("Exceptions")) == 1
 
 
 def _invoice(**overrides) -> ExtractionResult:

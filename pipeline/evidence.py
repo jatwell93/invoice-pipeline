@@ -1,10 +1,14 @@
+import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from email.message import EmailMessage
+from hashlib import sha256
 from sqlite3 import Connection, Row
 from typing import Any
 
+from .archive import ArchiveError, ArchiveWriter
 from .payrun_rules import normalize_state
 from .statements import normalize_reference
 
@@ -19,6 +23,58 @@ class Evidence:
 
 class EvidenceError(ValueError):
     pass
+
+
+def _encode_manifest(identity: str, outcome: Evidence | str, hashes: list[str]) -> bytes:
+    images = [
+        {"content_hash": digest, "archive_reference": ArchiveWriter.reference_for(digest)}
+        for digest in hashes
+    ]
+    payload = {"source_identity": identity, "images": images}
+    if isinstance(outcome, Evidence):
+        if not (
+            isinstance(outcome.vendor_id, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", outcome.vendor_id)
+            and type(outcome.total_cents) is int and 0 < outcome.total_cents < 2**63
+            and (outcome.ref is None or re.fullmatch(r"[\w./#-]+", outcome.ref))
+        ):
+            raise EvidenceError("evidence_manifest")
+        payload["evidence"] = {
+            "vendor_id": outcome.vendor_id, "total_cents": outcome.total_cents,
+            "paid_on": outcome.paid_on.isoformat() if outcome.paid_on else None, "ref": outcome.ref,
+        }
+    elif outcome in ("evidence_auth", "evidence_subject"):
+        payload["rejection"] = outcome
+    else:
+        raise EvidenceError("evidence_manifest")
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+
+def manifest_bytes(identity: str, outcome: Evidence | str, images: Iterable[bytes]) -> bytes:
+    return _encode_manifest(identity, outcome, [sha256(image).hexdigest() for image in images])
+
+
+def read_manifest(archive: ArchiveWriter, identity: str, data: bytes) -> Evidence | str:
+    try:
+        payload = json.loads(data)
+        hashes = [image["content_hash"] for image in payload["images"]]
+        if any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in hashes):
+            raise EvidenceError("evidence_manifest")
+        if "evidence" in payload:
+            fields = payload["evidence"]
+            paid_on = fields["paid_on"]
+            outcome = Evidence(
+                fields["vendor_id"], fields["total_cents"],
+                date.fromisoformat(paid_on) if paid_on is not None else None, fields["ref"],
+            )
+        else:
+            outcome = payload["rejection"]
+        if _encode_manifest(identity, outcome, hashes) != data:
+            raise EvidenceError("evidence_manifest")
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ArchiveError("archive_integrity_failed") from None
+    for digest in hashes:
+        archive.read(archive.reference_for(digest))
+    return outcome
 
 
 @dataclass(frozen=True)

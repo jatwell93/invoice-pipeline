@@ -41,7 +41,8 @@ class ArchiveWriter:
         self.root = Path(root)
         self.objects = self.root / "objects"
 
-    def _reference_for(self, content_hash: str) -> str:
+    @staticmethod
+    def reference_for(content_hash: str) -> str:
         return f"objects/{content_hash[:2]}/{content_hash}"
 
     def path_for(self, reference: str) -> Path:
@@ -61,7 +62,7 @@ class ArchiveWriter:
             raise TypeError("archive content must be bytes-like")
         data = bytes(content)
         digest = hashlib.sha256(data).hexdigest()
-        reference = self._reference_for(digest)
+        reference = self.reference_for(digest)
         destination = self.path_for(reference)
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
