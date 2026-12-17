@@ -141,7 +141,7 @@ def _payment_history(db: Connection, evidence: Evidence) -> tuple[set[str], set[
             owners.add(payment["invoice_id"])
             if (
                 payment["amount_cents"] == evidence.total_cents
-                and payment["payment_date"] == paid_on
+                and (paid_on is None or payment["payment_date"] in (None, paid_on))
                 and payment["reference"] is None
             ):
                 repeated = True

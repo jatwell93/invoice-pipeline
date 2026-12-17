@@ -473,14 +473,16 @@ def test_paid_observe_then_produce_balances_and_privacy(configured_poll, monkeyp
 
 
 @pytest.mark.parametrize("paid_on", ["", " 2026-12-03"])
-def test_same_epoch_resend_cannot_pay_unrelated_open_group(configured_poll, paid_on):
+@pytest.mark.parametrize("resent_on", ["", " 2026-12-03"])
+def test_same_epoch_resend_cannot_pay_unrelated_open_group(configured_poll, paid_on, resent_on):
     config = paid_config(configured_poll)
     with closing(open_ledger(config)) as ledger:
         add_invoice(ledger, "OLD", 200, date(2026, 12, 1), supplier="synthetic-vendor")
     original = paid_mail("PAID Synthetic Office 2" + paid_on)
     assert _poll(config, FakeMailbox({1: original})).non_ledger == 1
     seed_paid(config, "A", "B")
-    report = _poll(config, FakeMailbox({2: original}))
+    resend = paid_mail("PAID Synthetic Office 2" + resent_on)
+    report = _poll(config, FakeMailbox({2: resend}))
     assert (report.exceptions, report.non_ledger, _partition(report)) == (1, 0, (1, 1))
     assert _rows(config, "SELECT category FROM Exceptions") == [("evidence_duplicate",)]
     assert _rows(config, "SELECT payment_state FROM Payments") == [("owner-evidenced",)]

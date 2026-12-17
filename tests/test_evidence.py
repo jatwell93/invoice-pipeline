@@ -105,7 +105,10 @@ def test_prior_group_does_not_block_an_exact_open_invoice(ledger):
 @pytest.mark.parametrize("confirmed", [False, True])
 def test_recurring_total_matches_current_open_invoices(ledger, confirmed):
     old = add_invoice(ledger, "OLD", 300, DAY)
-    add_payment(ledger, old, 300, "owner-evidenced")
+    payment = ledger.create_payment(
+        payment_identity="old", amount_cents=300, payment_state="owner-evidenced", payment_date=DAY,
+    )
+    ledger.allocate_payment(payment, old, amount_cents=300)
     if confirmed:
         add_payment(ledger, old, 300, "bank-confirmed")
     later = Evidence("acme", 300, date(2026, 2, 15), None)
