@@ -43,10 +43,11 @@ class _Parser(argparse.ArgumentParser):
 class _Label:
     id: str
     file: str
+    kind: str
     fields: dict[str, str | date | Decimal]
 
 
-def _gold_fields(raw: Any) -> dict[str, str | date | Decimal]:
+def _gold_fields(raw: Any, kind: str) -> dict[str, str | date | Decimal]:
     if not isinstance(raw, dict) or raw.keys() != set(_FIELDS):
         raise _InputError("invalid_labels")
     number, printed_date, abn = (raw[key] for key in _FIELDS[:3])
@@ -65,6 +66,8 @@ def _gold_fields(raw: Any) -> dict[str, str | date | Decimal]:
     for key in _MONEY_FIELDS:
         cents = raw[key]
         if type(cents) is not int or not -(2**63) <= cents < 2**63:
+            raise _InputError("invalid_labels")
+        if key == "inc_gst" and (cents == 0 or (cents > 0) != (kind == "invoice")):
             raise _InputError("invalid_labels")
         fields[key] = Decimal(cents).scaleb(-2)
     return fields
@@ -115,8 +118,8 @@ def _labels(path: Path) -> tuple[list[dict[str, Any]], list[_Label]]:
             required = {"id", "file", "kind"} if kind == "non_invoice" else {"id", "file", "kind", "fields"}
             if row.keys() != required:
                 raise _InputError("invalid_labels")
-            fields = {} if kind == "non_invoice" else _gold_fields(row["fields"])
-            labels.append(_Label(doc_id, file, fields))
+            fields = {} if kind == "non_invoice" else _gold_fields(row["fields"], kind)
+            labels.append(_Label(doc_id, file, kind, fields))
             ids.add(doc_id)
             files.add(file.casefold())
         return entities, labels
@@ -248,7 +251,9 @@ def _measure(
             counts["rail_attempts"] += 1
             if result.accepted:
                 counts["rail_passing"] += 1
-                if not label.fields or any(actual.get(name) != expected for name, expected in label.fields.items()):
+                if result.kind != label.kind or any(
+                    actual.get(name) != expected for name, expected in label.fields.items()
+                ):
                     counts["rail_passing_wrong"] += 1
             else:
                 counts["rail_rejections"] += 1

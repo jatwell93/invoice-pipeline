@@ -15,7 +15,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -711,9 +711,6 @@ class _Producing:
         identity = self.identity(uid, item.part_path)
         if images is None:
             result = _extraction_for(item, self.packs, self.config.entities, ocr_backend=self.ocr_backend)
-            if not result.accepted and result.provenance.get("text_source") == "ocr":
-                # Preserve the disposition and provenance, not rejected OCR values.
-                result = replace(result, fields={})
         else:
             try:
                 for image in images:

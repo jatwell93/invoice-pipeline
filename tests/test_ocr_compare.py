@@ -132,6 +132,39 @@ def test_bad_labels_require_no_engine_and_emit_no_details(tmp_path, capfd, field
     assert capfd.readouterr() == ("", "ocr_compare: invalid_labels\n")
 
 
+@pytest.mark.parametrize(("kind", "total"), [
+    ("invoice", -11000), ("invoice", 0), ("credit_note", 11000), ("credit_note", 0),
+])
+def test_rejects_label_total_with_wrong_sign(tmp_path, capfd, kind, total):
+    row = _entry(1, kind)
+    row["fields"]["inc_gst"] = total
+    args = _inputs(tmp_path, [row]) + ["--adapter", "unimportable_private_adapter:backend"]
+    assert ocr_compare.main(args) == 2
+    assert capfd.readouterr() == ("", "ocr_compare: invalid_labels\n")
+
+
+def test_credit_kind_and_signed_amounts_count_in_comparison(tmp_path, monkeypatch, capfd):
+    rows = [_entry(1, "credit_note"), _entry(2, "credit_note")]
+    for row in rows:
+        row["fields"].update(ex_gst=-10000, gst=-1000, inc_gst=-11000)
+    args = _inputs(tmp_path, rows)
+    vendor = synthetic.pack()
+    for name in ("ex_gst", "gst", "inc_gst"):
+        vendor["fields"][name]["regex"] = vendor["fields"][name]["regex"].replace(r"([\d,.]+)", r"(-?[\d,.]+)")
+    vendor["fields"]["ref_invoice"] = r"Original Invoice: ([A-Z0-9-]+)"
+    monkeypatch.setattr(ocr_compare, "load_packs", lambda: [vendor])
+    invoice = synthetic.invoice_text().replace("INV-7", LABELS["invoice_number"])
+    credit = invoice.replace("Tax Invoice", "ADJUSTMENT NOTE").replace("GST: ", "GST: -")
+    credit = credit.replace("Total: ", "Total: -") + "Original Invoice: INV-6\n"
+    args += _adapter(monkeypatch, "ocr_fake_kinds", {rows[0]["file"]: credit, rows[1]["file"]: invoice})
+    assert ocr_compare.main(args) == 0
+    out, err = capfd.readouterr()
+    assert not err
+    [report] = json.loads(out)["engines"]
+    assert (report["rail_passing"], report["rail_passing_wrong"], report["rail_passing_wrong_rate"]) == (2, 1, 0.5)
+    assert report["key_fields"]["inc_gst"]["exact_matches"] == 1
+
+
 def test_cli_errors_and_help_do_not_echo_inputs(tmp_path, capfd):
     with pytest.raises(SystemExit) as invalid:
         ocr_compare.main(["folder-secret", "--unknown", "filename-secret"])

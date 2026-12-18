@@ -135,9 +135,10 @@ invented values:
 }
 ```
 
-Use `credit_note` for credits (with signed amounts), and `non_invoice` without
-fields for statements or other non-invoice/credit decoys. Money labels are
-integer cents, dates are `YYYY-MM-DD`, and ABNs are 11-digit strings.
+Use `credit_note` for credits and `non_invoice` without fields for statements
+or other decoys. Money labels are signed integer cents: the total must be
+positive for invoices and negative for credits. Dates are `YYYY-MM-DD`, and
+ABNs are 11-digit strings.
 
 - Output is JSON with positional IDs (`engine-1` is the first adapter), document
   IDs, counts, rates, and per-document wall-clock time in milliseconds. It does
@@ -148,8 +149,8 @@ integer cents, dates are `YYYY-MM-DD`, and ABNs are 11-digit strings.
   the number of values compared and the reference digit count, which is the
   digit-edit rate denominator. Insertions can make this rate exceed one.
 - Rail rejection rates use invoice/credit rail attempts; the wrong-value rate
-  uses rail-passing documents. An accepted invoice or credit from a labelled
-  non-invoice counts as wrong. Pre-rail failures, unsupported/native or
+  uses rail-passing documents. A mismatched kind or key field counts as wrong.
+  Pre-rail failures, unsupported/native or
   unreadable inputs, adapter failures, and recognized non-invoice results are
   visible separately. A zero denominator produces `null`. Successful command
   execution, zero coverage, or all rejections do not show that an engine passed.

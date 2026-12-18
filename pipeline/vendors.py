@@ -20,7 +20,8 @@ _OCR_MONEY = re.compile(
     rf"(?:(?:-?\$?|\$-)[ \t\u00a0]*{_OCR_MONEY_NUMBER}"
     rf"|\([ \t\u00a0]*\$?[ \t\u00a0]*{_OCR_MONEY_NUMBER}[ \t\u00a0]*\))"
 )
-_OCR_MONEY_FRAGMENT = r"[0-9OILS.,()+$-]+"
+_OCR_MONEY_FRAGMENT = re.compile(r"[0-9OILS.,()+$-]+", re.IGNORECASE | re.ASCII)
+_OCR_NEIGHBOR = r"[^ \t\u00a0\r\n:|*]"
 _LINE_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
 
 
@@ -165,7 +166,9 @@ def _anchor_pattern(anchor: str) -> re.Pattern[str]:
     return re.compile(pattern, re.IGNORECASE | re.ASCII)
 
 
-def _ocr_money_ok(text: str, capture: FieldCapture, lower_bound: int) -> bool:
+def _ocr_money_ok(
+    text: str, capture: FieldCapture, match: re.Match[str], *, offset: int = 0, lower_bound: int = 0,
+) -> bool:
     """Reject partial amounts before the deliberately lenient money parser."""
     raw = text[capture.span[0]:capture.span[1]]
     stripped = raw.strip()
@@ -181,11 +184,35 @@ def _ocr_money_ok(text: str, capture: FieldCapture, lower_bound: int) -> bool:
         return False
     if right and not (right[0].isspace() or right[0] in "|*"):
         return False
-    if re.search(rf"(?:^|[\s\u00a0:|*]){_OCR_MONEY_FRAGMENT}[ \t\u00a0]*\Z", left, re.IGNORECASE | re.ASCII):
-        return False
-    return re.match(
-        rf"[ \t\u00a0]*(?:[0-9]|{_OCR_MONEY_FRAGMENT}(?=$|[\s\u00a0:|*]))", right, re.IGNORECASE | re.ASCII,
-    ) is None
+    # A full amount explicitly captured by another group is a separate column.
+    sibling_spans = set()
+    for index, (a, b) in enumerate(match.regs[1:], 1):
+        if a < 0 or b <= a:
+            continue
+        value = match[index]
+        sibling_spans.add((
+            offset + a + len(value) - len(value.lstrip()),
+            offset + b - (len(value) - len(value.rstrip())),
+        ))
+    before = re.search(rf"(?<!{_OCR_NEIGHBOR})({_OCR_NEIGHBOR}+)[ \t\u00a0]*\Z", left)
+    after = re.match(rf"[ \t\u00a0]*({_OCR_NEIGHBOR}+)", right)
+    for neighbor, base, sign in (
+        (before, lower_bound, {"-", "+", "("}),
+        (after, end, {")"}),
+    ):
+        if neighbor is None:
+            continue
+        token = neighbor[1]
+        a, b = neighbor.span(1)
+        if (base + a, base + b) in sibling_spans and _OCR_MONEY.fullmatch(token):
+            continue
+        if token in sign or token[0] in "0123456789" or (
+            _OCR_MONEY_FRAGMENT.fullmatch(token) and any(char in "0123456789" for char in token)
+        ):
+            return False
+        if neighbor is after and token in {"+", "-"} and not right[b:].partition("\n")[0].strip():
+            return False
+    return True
 
 
 def _ocr_fallback_capture(text: str, fallback: dict[str, Any], *, money: bool) -> FieldCapture | None:
@@ -202,7 +229,7 @@ def _ocr_fallback_capture(text: str, fallback: dict[str, Any], *, money: bool) -
             capture = _group_capture(match, group, offset)
             if capture is None:
                 continue
-            if money and not _ocr_money_ok(text, capture, offset + anchor_match.end()):
+            if money and not _ocr_money_ok(text, capture, match, offset=offset, lower_bound=offset + anchor_match.end()):
                 return None
             return capture
         offset += len(raw)
@@ -215,7 +242,7 @@ def _capture_field(text: str, spec: str | dict[str, Any], *, ocr: bool = False, 
     if match is not None:
         capture = _group_capture(match, descriptor.get("group", 1))
         if capture is not None:
-            if ocr and money and not _ocr_money_ok(text, capture, 0):
+            if ocr and money and not _ocr_money_ok(text, capture, match):
                 return None
             return capture
     if not ocr or "ocr_fallback" not in descriptor:

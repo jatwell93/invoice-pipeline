@@ -579,7 +579,9 @@ class Ledger:
             safe_document_id = f"{base_id}-{suffix}"
 
         timestamp = _now()
-        fields_json = _metadata_json(result.fields)
+        # Rejected OCR extractions keep their provenance but not unverified field values.
+        fields = result.fields if result.accepted or result.provenance.get("text_source") != "ocr" else {}
+        fields_json = _metadata_json(fields)
         provenance_json = _metadata_json(result.provenance)
         exceptions_json = _metadata_json([exception.code for exception in result.exceptions])
         self.connection.execute(

@@ -412,6 +412,44 @@ def test_exception_disposition_is_safe(tmp_path: Path, caplog: pytest.LogCapture
     ledger.close()
 
 
+def test_rejected_ocr_fields_are_not_persisted(tmp_path: Path) -> None:
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    fields = {
+        "invoice_number": "INV-OCR-REJECT",
+        "invoice_date": date(2026, 1, 10),
+        "ex_gst": Decimal("100.00"),
+        "gst": Decimal("10.00"),
+        "inc_gst": Decimal("110.00"),
+    }
+    result = ExtractionResult(
+        False,
+        "invoice",
+        fields,
+        {"text_source": "ocr", "ocr_engine": "fake", "ocr_engine_version": "1.2"},
+        exceptions=[ExceptionResult("validation_failed", "rail failed")],
+    )
+    with pytest.raises(CrashSimulation):
+        ledger.process(
+            result,
+            b"rejected-ocr-bytes",
+            source_identity="ocr-rejected",
+            document_id="docr",
+            simulate_crash_after_archive=True,
+        )
+    row = ledger.connection.execute(
+        "SELECT fields_json, provenance_json FROM Processing WHERE document_id = 'docr'"
+    ).fetchone()
+    assert json.loads(row["fields_json"]) == {}
+    assert json.loads(row["provenance_json"])["text_source"] == "ocr"
+    assert result.fields == fields
+    assert [item.state for item in ledger.recover()] == ["exception"]
+    row = ledger.connection.execute(
+        "SELECT fields_json FROM Processing WHERE document_id = 'docr'"
+    ).fetchone()
+    assert json.loads(row["fields_json"]) == {}
+    ledger.close()
+
+
 def test_processing_state_transition_order(tmp_path: Path) -> None:
     ledger = Ledger(":memory:", archive=tmp_path / "archive")
     disposition = ledger.process(_invoice(), b"ordered", source_identity="o1", document_id="do1")

@@ -358,6 +358,7 @@ def test_ocr_fallback_matches_uppercase_confusables(anchor, observed):
 @pytest.mark.parametrize("label", ["Total:", "T0tal:"])
 @pytest.mark.parametrize("token", [
     "12O.34", "12.34x", "12.345", "12,34.56", "12:34", "12 34.56", "12.34-", "12.34\u00a056\u00a0AUD", "12.34 56BAD",
+    "12.34 )", "12.34 56 AUD", "12.34 -", "12.34 +",
 ])
 def test_ocr_amount_rejects_partial_or_corrupted_token(label, token):
     vendor = pack()
@@ -435,6 +436,38 @@ def test_ocr_amount_accepts_only_complete_lexemes():
     text = "Total: 12.34x\nT0tal: 99.99"
     assert extract_field_captures(text, poisoned, ocr=True)["inc_gst"] is None
     assert extract_fields(text, poisoned, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_structured_amounts():
+    shipped = next(pack for pack in load_packs() if pack["id"] == "clifford-hallam")
+    markup = "100.00 10.00 110.00 Totals in AUD"
+    fields = extract_fields(markup, shipped, ocr=True)
+    assert tuple(fields[key] for key in ("ex_gst", "gst", "inc_gst")) == ("100.00", "10.00", "110.00")
+
+    vendor = pack()
+    for name, group in (("ex_gst", 1), ("gst", 2), ("inc_gst", 3)):
+        vendor["fields"][name] = {
+            "regex": r"Code 015: *([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2})",
+            "group": group,
+            "ocr_fallback": {
+                "anchor": "Code 015:",
+                "value_regex": r" *([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2})",
+                "group": group,
+            },
+        }
+    fields = extract_fields("Code O l S: 100.00 10.00 110.00", vendor, ocr=True)
+    assert tuple(fields[key] for key in ("ex_gst", "gst", "inc_gst")) == ("100.00", "10.00", "110.00")
+
+
+@pytest.mark.parametrize(("text", "expr"), [
+    ("Total ($) 110.00", r"Total \(\$\) +([0-9.]+)"),
+    ("Total is 110.00", r"Total is +([0-9.]+)"),
+    ("Total: 110.00 + GST", r"Total: +([0-9.]+)"),
+])
+def test_ocr_amount_labels(text, expr):
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = expr
+    assert extract_fields(text, vendor, ocr=True)["inc_gst"] == "110.00"
 
 
 @pytest.fixture
