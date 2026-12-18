@@ -10,18 +10,25 @@ from typing import Any
 
 from .classify import classify
 from .documents import ExceptionResult, ExtractionResult, Verdict
-from .entities import find_abn, match_entity_evidence
+from .entities import find_abn, find_ocr_supplier_abn, match_entity_evidence
 from .llm import Fallback
 from .money import parse_money
+from .ocr import OCR_KEY_LINE_THRESHOLD, OCRBackend
 from .sources import SourceError, read_source
 from .validation import validation_rail
-from .vendors import extract_fields, load_packs, match_vendor_evidence
+from .vendors import (
+    extract_field_captures,
+    extract_fields,
+    load_packs,
+    match_vendor_evidence,
+)
 
 DATE_FORMATS = ("%d/%m/%Y", "%d.%m.%Y", "%d %b %Y", "%d %B %Y", "%Y-%m-%d")
 FRED_SUPPLIER = re.compile(r"^Supplier Name:\s*(.+)$", re.IGNORECASE)
 FRED_DATE = re.compile(r"^Invoice Date:\s*(\d{1,2}/\d{1,2}/\d{4})$", re.IGNORECASE)
 FRED_INVOICE = re.compile(r"^\d{4,}[\w/-]*$")
 FRED_MONEY = re.compile(r"^\$?-?[\d,]+\.\d{2}$")
+_OCR_KEY_FIELDS = ("invoice_number", "invoice_date", "ex_gst", "gst", "inc_gst")
 
 
 def parse_date(value: Any) -> date | None:
@@ -120,7 +127,9 @@ def validate_fred(report: dict[str, Any]) -> list[Verdict]:
     return verdicts
 
 
-def _normalize_fields(raw: dict[str, Any], pack: dict[str, Any], entity: dict[str, Any], supplier_abn: str) -> dict[str, Any]:
+def _normalize_fields(
+    raw: dict[str, Any], pack: dict[str, Any], entity: dict[str, Any], supplier_abn: str | None,
+) -> dict[str, Any]:
     invoice_date = parse_date(raw.get("invoice_date"))
     due_date = parse_date(raw.get("due_date"))
     terms = raw.get("terms_days")
@@ -152,17 +161,25 @@ def _normalize_fields(raw: dict[str, Any], pack: dict[str, Any], entity: dict[st
     }
 
 
-def process(path: str | Path, packs: list[dict[str, Any]] | None = None, entities: list[dict[str, Any]] | None = None, fallback: Fallback | None = None) -> ExtractionResult:
+def process(
+    path: str | Path, packs: list[dict[str, Any]] | None = None, entities: list[dict[str, Any]] | None = None,
+    fallback: Fallback | None = None, *, ocr_backend: OCRBackend | None = None,
+) -> ExtractionResult:
     path = Path(path)
     try:
-        source = read_source(path)
+        source = read_source(path, ocr_backend=ocr_backend)
     except SourceError as exc:
+        if exc.code.startswith("ocr_"):
+            return _failure("exception", {"text_source": "ocr"}, _exception(exc.code))
         return _failure("exception", {"path": path.name}, _exception(exc.code, str(exc)))
     except Exception as exc:  # sibling isolation is more important than one parser failure
         return _failure("exception", {"path": path.name}, _exception("source_unreadable", type(exc).__name__))
 
     kind, class_reason = classify(source.text)
-    provenance = {**source.provenance, "path": path.name, "classification": class_reason}
+    is_ocr = source.provenance.get("text_source") == "ocr"
+    provenance = {**source.provenance, "classification": class_reason}
+    if not is_ocr:
+        provenance["path"] = path.name
     if kind == "fred_report":
         report = parse_fred(source.rows)
         verdicts = validate_fred(report)
@@ -178,25 +195,56 @@ def process(path: str | Path, packs: list[dict[str, Any]] | None = None, entitie
         configured_packs = packs if packs is not None else load_packs()
     except ValueError as exc:
         return _failure(kind, provenance, _exception("vendor_pack_invalid", str(exc)))
-    supplier_abn = find_abn(source.text)
-    vendor = match_vendor_evidence(source.text, supplier_abn, configured_packs)
+    if is_ocr:
+        observed = find_ocr_supplier_abn(source.text)
+        supplier_abn = observed[0] if observed else None
+    else:
+        observed = None
+        supplier_abn = find_abn(source.text)
+    vendor = match_vendor_evidence(source.text, supplier_abn, configured_packs, infer_abn=not is_ocr)
     if vendor.pack is None:
+        code = "vendor_ambiguous" if vendor.status == "ambiguous" else "vendor_not_found"
+        if is_ocr:
+            return _failure(kind, provenance, _exception(code, vendor.reason))
         fb = fallback or Fallback()
         _, reason = fb.extract(source.text)
-        return _failure(kind, provenance, _exception("vendor_ambiguous" if vendor.status == "ambiguous" else "vendor_not_found", vendor.reason, fallback=reason))
+        return _failure(kind, provenance, _exception(code, vendor.reason, fallback=reason))
     if entities is None:
         return _failure(kind, provenance, _exception("entity_not_configured", "configured entity list is required"))
     entity = match_entity_evidence(source.text, entities, exclude_abn=supplier_abn)
     if entity.entity is None:
         return _failure(kind, provenance, _exception("entity_ambiguous" if entity.status == "ambiguous" else "entity_not_found", entity.reason))
 
-    raw = extract_fields(source.text, vendor.pack)
-    fields = _normalize_fields(raw, vendor.pack, entity.entity, supplier_abn or vendor.pack["abn"])
+    if is_ocr:
+        captures = extract_field_captures(source.text, vendor.pack, ocr=True)
+        raw = {name: capture.value if capture is not None else None for name, capture in captures.items()}
+    else:
+        captures = {}
+        raw = extract_fields(source.text, vendor.pack)
+        supplier_abn = supplier_abn or vendor.pack["abn"]
+    fields = _normalize_fields(raw, vendor.pack, entity.entity, supplier_abn)
     validation = validation_rail(kind, fields)
+    verdicts = [Verdict(v.code, v.ok, v.detail) for v in validation.verdicts] if is_ocr else list(validation.verdicts)
     if not validation.passed:
         failed = [verdict.code for verdict in validation.verdicts if not verdict.ok]
-        return _failure(kind, provenance, _exception("validation_failed", "validation rail failed", codes=failed), verdicts=list(validation.verdicts), fields=fields)
-    return ExtractionResult(True, kind, fields, provenance, list(validation.verdicts))
+        return _failure(kind, provenance, _exception("validation_failed", "validation rail failed", codes=failed), verdicts=verdicts, fields=fields)
+    if is_ocr:
+        spans = [capture.span for name in _OCR_KEY_FIELDS if (capture := captures.get(name)) is not None]
+        if observed is not None:
+            spans.append(observed[1])
+        weak = any(
+            line.score < OCR_KEY_LINE_THRESHOLD and line.start < end and start < line.end
+            for line in source.scored_lines
+            for start, end in spans
+        )
+        fields.update(
+            confidence=59 if weak else 79,
+            confidence_band="Low" if weak else "Medium",
+            confidence_reasons="ocr; low_score_key_line" if weak else "ocr",
+            review_state="unconfirmed",
+        )
+        provenance["extraction_method"] = "pack"
+    return ExtractionResult(True, kind, fields, provenance, verdicts)
 
 
 def process_folder(folder: str | Path, packs: list[dict[str, Any]] | None = None, entities: list[dict[str, Any]] | None = None) -> dict[str, ExtractionResult]:

@@ -106,8 +106,10 @@ class VendorMatch:
     reason: str
 
 
-def match_vendor_evidence(text: str, abn: str | None, packs: list[dict[str, Any]]) -> VendorMatch:
-    observed = abn or find_abn(text)
+def match_vendor_evidence(
+    text: str, abn: str | None, packs: list[dict[str, Any]], *, infer_abn: bool = True,
+) -> VendorMatch:
+    observed = abn or (find_abn(text) if infer_abn else None)
     if observed:
         hits = [pack for pack in packs if pack["abn"] == observed]
         if len(hits) == 1:

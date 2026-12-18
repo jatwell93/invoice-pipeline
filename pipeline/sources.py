@@ -6,10 +6,12 @@ import zipfile
 from pathlib import Path
 
 from .documents import SourceData
+from .ocr import OCRBackend, OCRError, read_ocr
 
 ODS_TABLE = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
 ODS_TEXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
 XLSX_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_IMAGE_ONLY_TYPES = {"image", "image-only", "image_only", "scanned", "image_based", "image-based"}
 
 
 class SourceError(ValueError):
@@ -102,7 +104,7 @@ def _table_source(path: Path, rows: list[tuple[str, ...]], source_type: str) -> 
     return SourceData(text, {"source_type": source_type, "table": True}, tuple(rows))
 
 
-def read_source(path: str | Path) -> SourceData:
+def read_source(path: str | Path, *, ocr_backend: OCRBackend | None = None) -> SourceData:
     source = Path(path)
     ext = source.suffix.casefold()
     if ext not in {".pdf", ".ods", ".xlsx"}:
@@ -118,8 +120,24 @@ def read_source(path: str | Path) -> SourceData:
         import pdf_inspector
         inspected = pdf_inspector.process_pdf(str(source))
         pdf_type = str(getattr(inspected, "pdf_type", "unknown"))
-        if pdf_type.casefold() in {"image", "image-only", "image_only"}:
-            raise SourceError("image_only_pdf", "OCR is not enabled in extract step 1")
+        if pdf_type.casefold() in _IMAGE_ONLY_TYPES:
+            if ocr_backend is None:
+                raise SourceError("image_only_pdf", "OCR is not enabled in extract step 1")
+            try:
+                recognized = read_ocr(source, getattr(inspected, "page_count", None), ocr_backend)
+            except OCRError as exc:
+                raise SourceError(str(exc)) from None
+            return SourceData(
+                recognized.markdown,
+                {
+                    "source_type": "pdf",
+                    "pdf_type": pdf_type,
+                    "text_source": "ocr",
+                    "ocr_engine": recognized.engine,
+                    "ocr_engine_version": recognized.version,
+                },
+                scored_lines=recognized.lines,
+            )
         markdown = getattr(inspected, "markdown", None)
         if markdown is None:
             raise SourceError("source_unreadable", "pdf-inspector returned no markdown")

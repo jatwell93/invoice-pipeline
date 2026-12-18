@@ -10,6 +10,8 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from .ocr import ScoredLine
+
 
 @dataclass(frozen=True)
 class ExceptionResult:
@@ -39,6 +41,7 @@ class SourceData:
     text: str
     provenance: dict[str, Any]
     rows: tuple[tuple[str, ...], ...] = ()
+    scored_lines: tuple[ScoredLine, ...] = ()
 
     def __iter__(self):
         yield self.text
