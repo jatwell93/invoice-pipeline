@@ -2,7 +2,7 @@
 
 **Updated:** 18 December 2026
 **Development workflow:** All work runs through t3code.
-**Current milestone:** Steps 1-7 are merged on `main`; Step 8 (`ocr`) is next.
+**Current milestone:** Steps 1-8a are merged on `main`; Step 8b (`ocr`) is next.
 
 ---
 
@@ -95,7 +95,7 @@ A failed rail check is never a low-confidence ledger row; it is an exception. Lo
 
 **Privacy:** document text stays local except when the LLM fallback runs; then the extracted text of that one document is sent to Gemini. Redact or accept this explicitly at pilot.
 
-## 3. Payment evidence (Step 8, next)
+## 3. Payment evidence (Step 7)
 
 Step 6 already separates ledger rows marked `owner-evidenced` from payment candidates. Step 7 added the authenticated mailbox path that records this evidence; a workbook answer is not payment evidence. Use synthetic mail for development and tests; live mailbox validation and the sending-address allowlist require owner confirmation (NU-10).
 
@@ -175,6 +175,7 @@ Choose the OCR engine on the image-only supplier's real documents, run locally.
 - **Measure per engine:** key-field exact-match (invoice number, date, ABN, ex-GST, GST, total); digit-level misreads; how often the arithmetic rail rejects a misread; how often a wrong value passes the rail (this must be zero); run time per document; install size and setup effort on the owner's machine.
 - **Decision rule (set before running):** pick the engine with zero rail-passing wrong values on the corpus. If both pass, pick the one that is easier to install and run. If neither does, those documents go to exceptions for manual entry and the plan is revisited.
 - **Fallback to native text:** if the supplier can be asked to send the original PDF with a text layer, that removes the OCR path for them entirely. This is a `needs-user` request (NU-15), not a dependency.
+- **Result (NU-17):** _pending_ - engine, version, corpus size, rail-passing wrong values, and the decision. Paste only the script's JSON summary; it holds counts, rates and timings, no document content.
 
 ## 8. Build order and status
 
@@ -186,8 +187,11 @@ A checked item means its implementation is merged on `main`; it does not certify
 - [x] **4. `ingest`** (`8a810d3`, `48aaca3`, PR #5) - read-only IMAP polling, idempotent attachment intake, disposition counts and recovery. Live mailbox setup and validation: NU-10. The watched-folder entry point remains available.
 - [x] **5. `bank`** (`58981ec`, PR #6) - NAB CSV import, idempotent occurrence-aware transaction identity, exact per-invoice matching and selected multi-invoice allocation. Ambiguous, unmatched and unsupported cases go to exceptions. Pilot export validation: NU-16.
 - [x] **6. `payrun`** (`ee0cc71`, PR #9) - per-store workbook generation, immutable run ID and revisions, guarded Y/N + notes import, and prior-month import before rollover. Owner scheduling and the trigger remain Step 9; live month-end acceptance remains NU-13.
-- [x] **7. `evidence` (next)** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
-- [ ] **8. `ocr`** - choose and add the local OCR engine using the §7 comparison; image-only files remain exceptions in the meantime. NU-14; NU-15 may retire this path for the supplier.
+- [x] **7. `evidence`** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
+- [x] **8a. `ocr-path`** (`1ac8e5f`, PR #12) - engine-agnostic `ocr(image) -> lines + scores` seam, image-only routing, `text_source`/engine columns, Medium cap + `unconfirmed`, opt-in OCR-tolerant anchors, and the owner-run comparison script `scripts/ocr_compare.py`. No engine is configured, so image-only files still go to exceptions.
+- [ ] **8b. `ocr-adapters`** (agent run) - `OCRBackend` adapters for Tesseract, PaddleOCR and pdf-inspector's built-in OCR (`process_pdf_with_ocr`, offline models) as optional extras, never required in CI; a vendor pack with `ocr_fallback` anchors for the image-only supplier, written from the NU-14 redacted pair; a labels-manifest template and an owner runbook for the comparison in `scripts/README.md`. No engine becomes the default. **Needs before run:** NU-14 redacted pair approved (open).
+- [ ] **8c. `ocr-decision`** (owner) - NU-17: run the §7 comparison and record the result. No agent run.
+- [ ] **8d. `ocr-enable`** (agent run) - pin the chosen engine as an optional extra, turn on the OCR path for watched-folder and mailbox intake behind configuration, and add install notes. If 8c found no safe engine, replace this step with "image-only stays manual entry". **Needs before run:** NU-17 (open).
 - [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.
 - [ ] **10. `v1.1`** - Laya shadow classifier and comparison report, outside the v1 critical path.
 
@@ -213,10 +217,11 @@ The Python package, privacy ignore rules and leak-scan script are in place (`3a2
 | NU-10 | Create a Gmail app password, store it in the git-ignored owner-only secrets file, confirm the owner's PAID sending addresses and validate the provider's Authentication-Results format locally | Secrets file exists with `0600` permissions; mailbox connection succeeds; addresses are listed; an owner test message passes the configured authserv-id and DMARC checks. Unsupported provider properties can cause rejection even with a DMARC pass. | `ingest`, `evidence` |
 | NU-11 | Confirm a paid, Australian-region Gemini tier and check its data-use terms; create the API credentials | Terms checked and noted; key stored in secrets | LLM fallback |
 | NU-12 | Choose the backup target (external disk or cloud folder) | Target chosen and writable | `ops` |
-| NU-14 | Provide image-only invoices from the main image-sending supplier: at least 10 real files in the private folder, plus two redacted by black boxes for the shared fixtures (see §12.3: text-based anonymisers cannot edit image content, so redact the image itself, check no buyer text remains under or beside the boxes, and strip PDF metadata) | Real files in the private folder; two redacted files pass the §12.4 leak scan and a visual check | OCR stage, engine comparison |
+| NU-14 | Provide image-only invoices from the main image-sending supplier: at least 10 real files in the private folder, plus two redacted by black boxes for the shared fixtures (see §12.3: text-based anonymisers cannot edit image content, so redact the image itself, check no buyer text remains under or beside the boxes, and strip PDF metadata) | Real files in the private folder; two redacted files pass the §12.4 leak scan and a visual check |  8b (redacted pair), NU-17 (all 10 files) |
 | NU-15 | Ask that supplier whether they can send the original PDF with a text layer instead of an image | Answer recorded; if yes, the OCR path for that supplier is retired | Nothing (optional) |
 | NU-13 | During the live check, confirm `unconfirmed` rows and compare the ledger with the manual list through at least two weeks and one full month-end Fred/NAB/pay-run cycle | Every eligible attachment has one terminal disposition; no silent miss or duplicate payable row; month-end variances are reason-coded | Go-live |
 | NU-16 | Provide a redacted NAB transaction CSV that preserves headers, date/amount/reference formats and includes synthetic or redacted examples of one invoice payment and one combined payment | Local fixture passes §12.4 review; expected allocations are recorded by safe ID | Pilot bank-format validation and live pay-run acceptance |
+| NU-17 | Install the OCR candidates outside the sandbox (Tesseract via apt; PaddleOCR and pdf-inspector OCR models downloaded once), label the NU-14 image-only files in a labels manifest kept in the private folder, run `scripts/ocr_compare.py` per the 8b runbook, and apply the §7 decision rule | The §7 "Result" line is filled in, and the chosen engine has zero rail-passing wrong values (or "neither" is recorded) | 8d |
 
 ## 10. Open inputs needed from owner
 
