@@ -358,7 +358,7 @@ def test_ocr_fallback_matches_uppercase_confusables(anchor, observed):
 @pytest.mark.parametrize("label", ["Total:", "T0tal:"])
 @pytest.mark.parametrize("token", [
     "12O.34", "12.34x", "12.345", "12,34.56", "12:34", "12 34.56", "12.34-", "12.34\u00a056\u00a0AUD", "12.34 56BAD",
-    "12.34 )", "12.34 56 AUD", "12.34 -", "12.34 +",
+    "12.34 )", "12.34 56 AUD", "12.34 -", "12.34 +", "12.34 $56BAD", "12.34 A$56BAD",
 ])
 def test_ocr_amount_rejects_partial_or_corrupted_token(label, token):
     vendor = pack()
@@ -459,15 +459,60 @@ def test_ocr_structured_amounts():
     assert tuple(fields[key] for key in ("ex_gst", "gst", "inc_gst")) == ("100.00", "10.00", "110.00")
 
 
-@pytest.mark.parametrize(("text", "expr"), [
-    ("Total ($) 110.00", r"Total \(\$\) +([0-9.]+)"),
-    ("Total is 110.00", r"Total is +([0-9.]+)"),
-    ("Total: 110.00 + GST", r"Total: +([0-9.]+)"),
+@pytest.mark.parametrize('mode', ['siblings', 'fallback', 'separate'])
+def test_ocr_currency_columns(mode):
+    vendor = pack()
+    names = ('ex_gst', 'gst', 'inc_gst')
+    amount = r'\$?([\d,]+\.\d{2})'
+    row = ' '.join([amount] * 3)
+    if mode == 'separate':
+        for index, name in enumerate(names):
+            vendor['fields'][name] = r'Totals ' + r'\$?[\d,]+\.\d{2} ' * index + amount
+        text = 'Totals $100.00 $10.00 $110.00'
+    else:
+        for index, name in enumerate(names, 1):
+            vendor['fields'][name] = {
+                'regex': 'Totals ' + row,
+                'group': index,
+                'ocr_fallback': {'anchor': 'Totals', 'value_regex': ' ' + row, 'group': index},
+            }
+        label = 'T0tals' if mode == 'fallback' else 'Totals'
+        text = f'{label} $100.00 $10.00 $110.00'
+    captures = extract_field_captures(text, vendor, ocr=True)
+    for name, expected in zip(names, ('100.00', '10.00', '110.00'), strict=True):
+        capture = captures[name]
+        assert capture is not None
+        assert capture.value == expected
+        assert capture.span == (text.index('$' + expected) + 1, text.index('$' + expected) + 1 + len(expected))
+
+
+@pytest.mark.parametrize(("text", "expr", "expected"), [
+    ("Total ($) 110.00", r"Total \(\$\) +([0-9.]+)", "110.00"),
+    ("Total is 110.00", r"Total is +([0-9.]+)", "110.00"),
+    ("Total: 110.00 + GST", r"Total: +([0-9.]+)", "110.00"),
+    ("GST 10% $10.00", r"GST 10%\s+\$?([\d,]+\.\d{2})", "10.00"),
+    ("Total: A$110.00", r"Total:\s*A?\$([\d,]+\.\d{2})", "110.00"),
 ])
-def test_ocr_amount_labels(text, expr):
+def test_ocr_amount_labels(text, expr, expected):
     vendor = pack()
     vendor["fields"]["inc_gst"] = expr
-    assert extract_fields(text, vendor, ocr=True)["inc_gst"] == "110.00"
+    assert extract_fields(text, vendor, ocr=True)["inc_gst"] == expected
+
+
+def test_ocr_amount_labels_rejects_sign_before_currency_alias():
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = r"Total:\s*-?A?\$([\d,]+\.\d{2})"
+    assert extract_field_captures("Total: -A$12.34", vendor, ocr=True)["inc_gst"] is None
+    assert extract_fields("Total: -A$12.34", vendor, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_partial_peer_capture_does_not_validate_neighbor():
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = r"Total: (\d+\.\d{2})"
+    vendor["fields"]["gst"] = r" (\d+)BAD"
+    captures = extract_field_captures("Total: 12.34 56BAD", vendor, ocr=True)
+    assert captures["inc_gst"] is None
+    assert captures["gst"] is None
 
 
 @pytest.fixture
