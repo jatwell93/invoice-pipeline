@@ -56,6 +56,35 @@ Total: {total}
 """
 
 
+def image_only_pdf() -> bytes:
+    """Build a single-page PDF containing only a synthetic gray pixel."""
+    paint = b"q 300 0 0 300 0 0 cm /Im0 Do Q\n"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
+            b"/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
+        ),
+        b"<< /Length %d >>\nstream\n" % len(paint) + paint + b"endstream",
+        (
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+            b"/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream"
+        ),
+    )
+    pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(b"%d 0 obj\n" % index + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    for offset in offsets:
+        pdf.extend(b"%010d 00000 n \n" % offset)
+    pdf.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+    return bytes(pdf)
+
+
 def install_pdf(monkeypatch, markdown=None, pdf_type="text"):
     if markdown is None:
         markdown = invoice_text()

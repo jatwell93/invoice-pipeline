@@ -36,6 +36,7 @@ from .evidence import EvidenceError, manifest_bytes, parse_evidence
 from .ledger import TERMINAL_STATES, CrashSimulation, Disposition, Ledger
 from .mailbox import FetchedMessage, ImapMailbox, MailboxError
 from .mailbox import Mailbox as MailboxTransport
+from .ocr import OCRBackend
 from .vendors import load_packs
 
 LOGGER = logging.getLogger(__name__)
@@ -630,6 +631,7 @@ class _Producing:
     epoch: _Epoch
     run: _Run
     packs: list[dict[str, Any]]
+    ocr_backend: OCRBackend | None
     counted: set[int] = field(default_factory=set)
     retired: set[str] = field(default_factory=set)
 
@@ -708,7 +710,7 @@ class _Producing:
     ) -> None:
         identity = self.identity(uid, item.part_path)
         if images is None:
-            result = _extraction_for(item, self.packs, self.config.entities)
+            result = _extraction_for(item, self.packs, self.config.entities, ocr_backend=self.ocr_backend)
         else:
             try:
                 for image in images:
@@ -799,12 +801,13 @@ class _Producing:
 
 def _extraction_for(
     item: AttachmentCandidate, packs: list[dict[str, Any]], entities: tuple[dict[str, Any], ...],
+    *, ocr_backend: OCRBackend | None = None,
 ) -> ExtractionResult:
     with TemporaryDirectory(prefix="invoice-ingest-") as staging:
         path = Path(staging) / f"source{item.suffix}"
         path.write_bytes(item.data)
         try:
-            return extract.process(path, packs=packs, entities=list(entities))
+            return extract.process(path, packs=packs, entities=list(entities), ocr_backend=ocr_backend)
         except (OSError, sqlite3.Error, CrashSimulation):
             raise
         # Isolate document-local extractor failures without leaking their text.
@@ -857,11 +860,12 @@ def _poll_lock(connection: sqlite3.Connection) -> Iterator[None]:
 def poll(
     config: IngestConfig, ledger: Ledger, mailbox: Mailbox, *,
     clock: Callable[[], datetime] = _system_now, crash: Callable[[str], None] | None = None,
+    ocr_backend: OCRBackend | None = None,
 ) -> PollReport:
     """Run one scan on a caller-owned, file-backed ledger and mailbox."""
     try:
         with _poll_lock(ledger.connection):
-            return _poll_locked(config, ledger, mailbox, clock=clock, crash=crash)
+            return _poll_locked(config, ledger, mailbox, clock=clock, crash=crash, ocr_backend=ocr_backend)
     except _PollRefused as exc:
         return PollReport(
             run_id=None, status="failed", error_category=exc.category,
@@ -871,7 +875,7 @@ def poll(
 
 def _poll_locked(
     config: IngestConfig, ledger: Ledger, mailbox: Mailbox, *,
-    clock: Callable[[], datetime], crash: Callable[[str], None] | None,
+    clock: Callable[[], datetime], crash: Callable[[str], None] | None, ocr_backend: OCRBackend | None,
 ) -> PollReport:
     started = _timestamp(clock())
     store = IngestStore(ledger.connection)
@@ -883,7 +887,7 @@ def _poll_locked(
 
     try:
         try:
-            _scan_mailbox(config, ledger, mailbox, run)
+            _scan_mailbox(config, ledger, mailbox, run, ocr_backend=ocr_backend)
         except CountInvariantError:
             error_category = "count_invariant_violated"
         except MailboxError as exc:
@@ -900,7 +904,9 @@ def _poll_locked(
         raise
 
 
-def _scan_mailbox(config: IngestConfig, ledger: Ledger, mailbox: Mailbox, run: _Run) -> None:
+def _scan_mailbox(
+    config: IngestConfig, ledger: Ledger, mailbox: Mailbox, run: _Run, *, ocr_backend: OCRBackend | None,
+) -> None:
     store = run.store
     packs: list[dict[str, Any]] = []
     if config.entities:
@@ -930,7 +936,7 @@ def _scan_mailbox(config: IngestConfig, ledger: Ledger, mailbox: Mailbox, run: _
         else (uid for uid in mailbox.search_from(cursor_before + 1) if uid > cursor_before)
     )
     if config.entities:
-        _scan_producing(_Producing(config, ledger, store, epoch, run, packs), mailbox, candidates)
+        _scan_producing(_Producing(config, ledger, store, epoch, run, packs, ocr_backend), mailbox, candidates)
     else:
         for uid in sorted(candidates):
             message = next((message for message in mailbox.fetch([uid]) if message.uid == uid), None)

@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS Invoices (
     content_hash TEXT NOT NULL,
     archive_reference TEXT NOT NULL,
     extraction_method TEXT,
+    text_source TEXT NOT NULL DEFAULT 'native' CHECK (text_source IN ('native','ocr')),
+    ocr_engine TEXT,
+    ocr_engine_version TEXT,
     pack_id TEXT,
     pack_version TEXT,
     provenance_json TEXT NOT NULL DEFAULT '{}',
@@ -472,9 +475,7 @@ class Ledger:
             self.connection = sqlite3.connect(target)
             self._owns_connection = True
         self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self.connection.executescript(SCHEMA)
-        self.connection.commit()
+        create_schema(self.connection)
         archive = archive if archive is not None else archive_dir
         if archive is None:
             # A caller that needs restart durability supplies an explicit
@@ -578,7 +579,9 @@ class Ledger:
             safe_document_id = f"{base_id}-{suffix}"
 
         timestamp = _now()
-        fields_json = _metadata_json(result.fields)
+        # Rejected OCR extractions keep their provenance but not unverified field values.
+        fields = result.fields if result.accepted or result.provenance.get("text_source") != "ocr" else {}
+        fields_json = _metadata_json(fields)
         provenance_json = _metadata_json(result.provenance)
         exceptions_json = _metadata_json([exception.code for exception in result.exceptions])
         self.connection.execute(
@@ -833,6 +836,15 @@ class Ledger:
             if existing["total_cents"] != total:
                 raise ValueError("business_key_total_changed")
             return existing["id"]
+        text_source = result.provenance.get("text_source", "native")
+        if text_source not in ("native", "ocr"):
+            raise ValueError("invalid_text_source")
+        ocr_engine = ocr_engine_version = None
+        if text_source == "ocr":
+            ocr_engine = result.provenance.get("ocr_engine")
+            ocr_engine_version = result.provenance.get("ocr_engine_version")
+            if not all(isinstance(value, str) and value.strip() for value in (ocr_engine, ocr_engine_version)):
+                raise ValueError("missing_ocr_engine_metadata")
         timestamp = _now()
         invoice_id = str(uuid.uuid4())
         self.connection.execute(
@@ -841,15 +853,17 @@ class Ledger:
               normalized_invoice_number, business_key, invoice_number, document_type,
               invoice_date, due_date, subtotal_cents, gst_cents, total_cents,
               currency, source_identity, content_hash, archive_reference,
-              extraction_method, pack_id, pack_version, provenance_json,
+              extraction_method, text_source, ocr_engine, ocr_engine_version,
+              pack_id, pack_version, provenance_json,
               confidence, confidence_band, confidence_reasons, review_state,
               processing_state, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (invoice_id, row["document_id"], str(entity_id), fields.get("entity"), str(supplier_id), fields.get("supplier"),
              key_parts[2], key, str(number), result.kind, _date_value(fields.get("invoice_date")),
              _date_value(fields.get("due_date")), ex, gst, total, str(fields.get("currency", "AUD")),
              row["source_identity"], row["content_hash"], row["archive_reference"],
              fields.get("extraction_method") or result.provenance.get("extraction_method"),
+             text_source, ocr_engine, ocr_engine_version,
              fields.get("pack_id"), str(fields["pack_version"]) if fields.get("pack_version") is not None else None,
              _metadata_json(result.provenance), fields.get("confidence"), fields.get("confidence_band"),
              fields.get("confidence_reasons"), fields.get("review_state", "unreviewed"), "ledgered", timestamp, timestamp),
@@ -1211,6 +1225,32 @@ def create_schema(connection: sqlite3.Connection) -> sqlite3.Connection:
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(SCHEMA)
     connection.commit()
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(Invoices)")}
+    if not {"text_source", "ocr_engine", "ocr_engine_version"} <= columns:
+        # A managed sqlite3 connection (autocommit=False) opens a fresh empty
+        # transaction right after commit(); step out of it, migrate under an
+        # explicit BEGIN IMMEDIATE, then restore the ambient transaction.
+        resume_transaction = connection.in_transaction
+        if resume_transaction:
+            connection.execute("COMMIT")
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(Invoices)")}
+            for name, sql in (
+                ("text_source", "ALTER TABLE Invoices ADD COLUMN text_source TEXT NOT NULL DEFAULT 'native' CHECK (text_source IN ('native','ocr'))"),
+                ("ocr_engine", "ALTER TABLE Invoices ADD COLUMN ocr_engine TEXT"),
+                ("ocr_engine_version", "ALTER TABLE Invoices ADD COLUMN ocr_engine_version TEXT"),
+            ):
+                if name not in columns:
+                    connection.execute(sql)
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            if resume_transaction:
+                connection.execute("BEGIN")
     return connection
 
 

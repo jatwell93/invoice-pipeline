@@ -5,6 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 ABN_WEIGHTS = (10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19)
+_OCR_ABN = re.compile(
+    r"\bABN[ \t\u00a0]*[:#]?[ \t\u00a0]*((?:[0-9][ \t\u00a0]*){10}[0-9])\b(?![ \t\u00a0]*[0-9])",
+    re.IGNORECASE,
+)
+_BUYER_LABEL = re.compile(r"\b(?:buyer|customer)[ \t\u00a0]*\Z", re.IGNORECASE)
 
 
 def normalize_abn(value: str | None) -> str:
@@ -25,6 +30,19 @@ def find_abn(text: str) -> str | None:
     if not match:
         return None
     return normalize_abn(match.group(1))
+
+
+def find_ocr_supplier_abn(text: str) -> tuple[str, tuple[int, int]] | None:
+    """Find the printed supplier ABN and its span without repairing digits."""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        for match in _OCR_ABN.finditer(line):
+            if _BUYER_LABEL.search(line[:match.start()]):
+                continue
+            start, end = match.span(1)
+            return normalize_abn(match.group(1)), (offset + start, offset + end)
+        offset += len(line)
+    return None
 
 
 @dataclass(frozen=True)

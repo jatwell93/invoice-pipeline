@@ -44,6 +44,7 @@ from pipeline.ingest import (
 )
 from pipeline.ledger import CrashSimulation, Ledger
 from pipeline.mailbox import FetchedMessage, MailboxError
+from pipeline.ocr import OCRBackend, OCRLine, OCRResult
 from pipeline.views import generate_views
 from tests import synthetic
 from tests.scripted_imap import ScriptedServer, connect_mailbox
@@ -642,6 +643,115 @@ def _logged_counts(**overrides: int) -> dict[str, str]:
 
 def _objects(config: IngestConfig) -> list[Path]:
     return [path for path in config.archive_dir.rglob("*") if path.is_file()]
+
+
+def _ocr_result(text: str) -> OCRResult:
+    return OCRResult("fake", "1.2", tuple(OCRLine(line, 0.95) for line in text.splitlines()))
+
+
+def test_poll_ocr_routes_and_balances(configured_poll, monkeypatch, caplog, capsys):
+    config = configured_poll
+    native, mixed, clean, misread, failed = (b"%PDF-1.4 synthetic " + tag for tag in (
+        b"native", b"mixed", b"clean", b"misread", b"adapter failure",
+    ))
+    native_bodies = {
+        native: ("text", synthetic.invoice_text().replace("INV-7", "INV-NATIVE")),
+        mixed: ("mixed", synthetic.invoice_text().replace("INV-7", "INV-MIXED")),
+    }
+    rejected_number = "INV-OCR-REJECT-CANARY"
+    raw_line = "OCR-RAW-LINE-CANARY"
+    adapter_error = "OCR-ADAPTER-CANARY"
+    ocr_bodies = {
+        clean: synthetic.invoice_text(total="110.03").replace("INV-7", "INV-OCR")
+        .replace("Ex GST: 100.00", "Ex GST: 100.01").replace("GST: 10.00", "GST: 10.02"),
+        misread: synthetic.invoice_text(total="119.00").replace("INV-7", rejected_number) + raw_line + "\n",
+    }
+
+    def inspect(path):
+        pdf_type, markdown = native_bodies.get(Path(path).read_bytes(), ("scanned", None))
+        return SimpleNamespace(pdf_type=pdf_type, markdown=markdown, page_count=1, confidence=0.98)
+
+    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(process_pdf=inspect))
+    rendered = []
+
+    def render(path, index):
+        assert index == 0
+        data = path.read_bytes()
+        rendered.append(data)
+        return data
+
+    def recognize(data):
+        if data == failed:
+            raise RuntimeError(adapter_error)
+        return _ocr_result(ocr_bodies[data])
+
+    backend = OCRBackend(render, recognize)
+    messages = {uid: _mail(data) for uid, data in enumerate((native, mixed, clean, misread, failed), 101)}
+    with closing(open_ledger(config)) as ledger:
+        report = poll(config, ledger, FakeMailbox(messages), clock=fixed_clock(), ocr_backend=backend)
+
+    assert (report.status, report.cursor_last_uid, _partition(report)) == ("completed", 105, (5, 5))
+    assert (report.ledgered, report.exceptions, report.retryable_failures, report.documents_archived) == (3, 2, 0, 5)
+    assert rendered == [clean, misread, failed]
+    assert _rows(config, "SELECT invoice_number, text_source, ocr_engine, ocr_engine_version FROM Invoices ORDER BY rowid") == [
+        ("INV-NATIVE", "native", None, None),
+        ("INV-MIXED", "native", None, None),
+        ("INV-OCR", "ocr", "fake", "1.2"),
+    ]
+    assert _rows(config, """
+        SELECT subtotal_cents, gst_cents, total_cents, extraction_method, confidence, confidence_band, review_state
+        FROM Invoices WHERE text_source = 'ocr'
+    """) == [(10001, 1002, 11003, "pack", 79, "Medium", "unconfirmed")]
+    assert _rows(config, "SELECT category FROM Exceptions ORDER BY rowid") == [
+        ("validation_failed",), ("ocr_engine_failed",),
+    ]
+    assert [json.loads(row[0]) for row in _rows(config, "SELECT fields_json FROM Processing WHERE state = 'exception'")] == [
+        {}, {},
+    ]
+    assert _partition(_poll(config, FakeMailbox(messages))) == (0, 0)
+
+    identities = _rows(config, "SELECT document_id, state FROM Processing ORDER BY rowid")
+    with closing(open_ledger(config)) as ledger:
+        replay = poll(config, ledger, FakeMailbox(messages, uidvalidity=8), clock=fixed_clock(), ocr_backend=backend)
+    assert (replay.status, replay.cursor_last_uid, _partition(replay)) == ("completed", 105, (5, 5))
+    assert (replay.ledgered, replay.exceptions, replay.retryable_failures, replay.documents_archived) == (3, 2, 0, 0)
+    assert _rows(config, "SELECT document_id, state FROM Processing ORDER BY rowid") == identities
+    assert _rows(config, "SELECT COUNT(*) FROM Invoices") == [(3,)]
+    assert _rows(config, "SELECT COUNT(*) FROM Exceptions") == [(2,)]
+
+    output = capsys.readouterr()
+    diagnostics = output.out + output.err + caplog.text + str(_ledger_text(config.ledger_db))
+    diagnostics += json.dumps([report.to_dict(), replay.to_dict()])
+    for canary in (rejected_number, raw_line, adapter_error):
+        assert canary not in diagnostics
+
+
+def test_poll_ocr_default_real_image(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    monkeypatch.setattr(ingest, "load_packs", lambda: [synthetic.pack()])
+    data = synthetic.image_only_pdf()
+
+    first = _poll(config, FakeMailbox({101: _mail(data)}))
+    assert (first.status, first.cursor_last_uid, _partition(first)) == ("completed", 101, (1, 1))
+    assert (first.exceptions, first.ledgered, first.documents_archived) == (1, 0, 1)
+
+    replay = _poll(config, FakeMailbox({2: _mail(data)}, uidvalidity=3))
+    assert (replay.status, replay.cursor_last_uid, _partition(replay)) == ("completed", 2, (1, 1))
+    assert (replay.exceptions, replay.ledgered, replay.documents_archived) == (1, 0, 0)
+    assert _rows(config, "SELECT category FROM Exceptions") == [("image_only_pdf",)]
+    assert not _rows(config, "SELECT id FROM Invoices")
+
+
+def test_watched_folder_ocr(tmp_path):
+    path = tmp_path / "synthetic.pdf"
+    path.write_bytes(synthetic.image_only_pdf())
+    backend = OCRBackend(lambda path, page: path.read_bytes(), lambda _: _ocr_result(synthetic.invoice_text()))
+    options = {"packs": [synthetic.pack()], "entities": ENTITIES}
+
+    [result] = extract.process_folder(tmp_path, **options, ocr_backend=backend).values()
+    assert result.accepted and result.provenance["text_source"] == "ocr"
+    [default] = extract.process_folder(tmp_path, **options).values()
+    assert not default.accepted and default.exception.code == "image_only_pdf"
 
 
 def test_first_poll_ledgers_an_invoice_and_records_its_identity(

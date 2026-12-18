@@ -108,7 +108,8 @@ def _total(lines: Iterable[PayRunLine]) -> int:
 
 def _confidence(line: PayRunLine) -> str:
     band = line.placement.band
-    return band if line.score is None else f"{line.score} {band}"
+    confidence = band if line.score is None else f"{line.score} {band}"
+    return f"{confidence} (OCR)" if line.text_source == "ocr" else confidence
 
 
 def _weakest(lines: Iterable[PayRunLine]) -> PayRunLine:

@@ -7,15 +7,24 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from synthetic import ENTITIES, image_only_pdf
 
 from pipeline.classify import classify
 from pipeline.entities import match_entity_evidence, valid_abn
 from pipeline.extract import main, parse_fred, process, validate_fred
+from pipeline.ledger import Ledger
 from pipeline.llm import Fallback
 from pipeline.money import parse_money
-from pipeline.sources import read_source
+from pipeline.ocr import OCRBackend, OCRLine, OCRResult
+from pipeline.sources import SourceError, read_source
 from pipeline.validation import business_key
-from pipeline.vendors import load_packs, match_vendor_evidence, validate_pack
+from pipeline.vendors import (
+    extract_field_captures,
+    extract_fields,
+    load_packs,
+    match_vendor_evidence,
+    validate_pack,
+)
 
 VENDOR_ABN = "69166626428"
 ENTITY_ABN = "46138739580"
@@ -205,3 +214,489 @@ def test_watched_folder_end_to_end_and_cli(monkeypatch, tmp_path, capsys):
     assert results["invoice.pdf"].accepted and not results["broken.ods"].accepted
     assert main([str(tmp_path)]) == 0
     assert '"file": "invoice.pdf"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fallback", [
+    None,
+    "anchor",
+    42,
+    {},
+    {"anchor": "Code:", "value_regex": r"\d+", "extra": True},
+    {"value_regex": r"\d+"},
+    {"anchor": "Code:"},
+    {"anchor": "   ", "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": "  "},
+    {"anchor": 42, "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": 42},
+    {"anchor": "first\nsecond", "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": "("},
+    {"anchor": "Code:", "value_regex": r"Code"},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": True},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": 0},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": -1},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": 2},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": "1"},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": "missing"},
+])
+def test_ocr_fallback_descriptor_validation(fallback):
+    broken = pack()
+    broken["fields"]["invoice_number"] = {
+        "regex": r"Invoice Number:\s*([A-Z0-9-]+)",
+        "ocr_fallback": fallback,
+    }
+    with pytest.raises(ValueError, match="vendor_pack_invalid_ocr_fallback:invoice_number"):
+        validate_pack(broken)
+
+
+def test_ocr_fallback_valid_descriptors():
+    default = pack()
+    default["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    assert validate_pack(default) == default
+    text = "Code O15.: INV-D1"
+    capture = extract_field_captures(text, default, ocr=True)["invoice_number"]
+    assert capture.value == "INV-D1"
+    assert capture.span == (text.index("INV-D1"), text.index("INV-D1") + len("INV-D1"))
+
+    named = pack()
+    named["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {
+            "anchor": "Code 015.:",
+            "value_regex": r"[ \t]*(?P<num>[\w-]+)",
+            "group": "num",
+        },
+    }
+    assert validate_pack(named) == named
+    assert extract_field_captures(text, named, ocr=True)["invoice_number"].value == "INV-D1"
+
+    second = pack()
+    second["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {
+            "anchor": "Code 015.:",
+            "value_regex": r"[ \t]*([A-Z]+)-([0-9]+)",
+            "group": 2,
+        },
+    }
+    assert validate_pack(second) == second
+    pair = "Code O15.: AB-12"
+    assert extract_field_captures(pair, second, ocr=True)["invoice_number"].value == "12"
+
+
+def test_ocr_fallback_preserves_spans():
+    vendor = pack()
+    vendor["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    for found_anchor in ("Code O15.:", "Code 0l5.:", "Code 01S.:", "Code 0 1 5.:", "cOdE O1 S.:"):
+        text = f"INV-OlS\r\n{found_anchor} INV-OlS\r\n"
+        capture = extract_field_captures(text, vendor, ocr=True)["invoice_number"]
+        assert capture.value == "INV-OlS"
+        assert capture.span == (text.rindex("INV-OlS"), text.rindex("INV-OlS") + len("INV-OlS"))
+        assert extract_fields(text, vendor, ocr=True)["invoice_number"] == "INV-OlS"
+        assert extract_fields(text, vendor)["invoice_number"] is None
+        assert extract_fields(text, pack(), ocr=True)["invoice_number"] is None
+
+    # The fallback never bridges a line break, even when the value pattern could.
+    bridged = pack()
+    bridged["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"\s*([\w-]+)"},
+    }
+    across = "Code OlS.:\nINVOICE-2"
+    assert extract_field_captures(across, bridged, ocr=True)["invoice_number"] is None
+    assert extract_fields(across, bridged, ocr=True)["invoice_number"] is None
+
+    # Letters cannot gain the digit gap, '.' stays literal, and the anchor
+    # cannot hide inside a larger word.
+    for bad_anchor in ("Co de O15.:", "Code 015x:", "XCode O15.:"):
+        text = f"INV-X\r\n{bad_anchor} INV-X\r\n"
+        assert extract_field_captures(text, vendor, ocr=True)["invoice_number"] is None
+        assert extract_fields(text, vendor, ocr=True)["invoice_number"] is None
+
+    # An exact match always wins, even when a fallback anchor comes first.
+    precedence = "Code OlS.: DECOY\nCode 015.: EXACT"
+    assert extract_fields(precedence, vendor, ocr=True)["invoice_number"] == "EXACT"
+    assert extract_field_captures(precedence, vendor, ocr=True)["invoice_number"].value == "EXACT"
+
+    # value_regex is matched from the anchor end, never searched.
+    searched = pack()
+    searched["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*prefix[ \t]*([\w-]+)"},
+    }
+    decoy = "Code O15.: junk prefix INV-9"
+    assert extract_field_captures(decoy, searched, ocr=True)["invoice_number"] is None
+    assert extract_fields(decoy, searched, ocr=True)["invoice_number"] is None
+
+    # An explicit exact group still applies on the unchanged path.
+    grouped = pack()
+    grouped["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *(\w+) *([\w-]+)",
+        "group": 2,
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    pair_text = "Code 015.: AB INV-2"
+    assert extract_fields(pair_text, grouped)["invoice_number"] == "INV-2"
+    assert extract_field_captures(pair_text, grouped, ocr=True)["invoice_number"].value == "INV-2"
+
+
+@pytest.mark.parametrize(("anchor", "observed"), [("LOT S:", "L0T 5:"), ("L0T 5:", "LOT S:")])
+def test_ocr_fallback_matches_uppercase_confusables(anchor, observed):
+    vendor = pack()
+    vendor["fields"]["invoice_number"] = {
+        "regex": r"Invoice Number: *([\w-]+)",
+        "ocr_fallback": {"anchor": anchor, "value_regex": r" *([\w-]+)"},
+    }
+    assert extract_fields(f"{observed} INV-5", vendor, ocr=True)["invoice_number"] == "INV-5"
+
+
+@pytest.mark.parametrize("label", ["Total:", "T0tal:"])
+@pytest.mark.parametrize("token", [
+    "12O.34", "12.34x", "12.345", "12,34.56", "12:34", "12 34.56", "12.34-", "12.34\u00a056\u00a0AUD", "12.34 56BAD",
+    "12.34 )", "12.34 56 AUD", "12.34 -", "12.34 +", "12.34 $56BAD", "12.34 A$56BAD",
+])
+def test_ocr_amount_rejects_partial_or_corrupted_token(label, token):
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    text = f"{label} {token}"
+    assert extract_field_captures(text, vendor, ocr=True)["inc_gst"] is None
+    assert extract_fields(text, vendor, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_amount_accepts_only_complete_lexemes():
+    generous = pack()
+    generous["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*([()$+\-.,0-9]+)",
+        },
+    }
+    for text, expected in (
+        ("T0tal: $1,234.56", Decimal("1234.56")),
+        ("T0tal: (1234.50)", Decimal("-1234.50")),
+        ("T0tal: 12.34 | GST 1.23", Decimal("12.34")),
+        ("T0tal: 12.34\nT0tal: 56.78", Decimal("12.34")),
+    ):
+        capture = extract_field_captures(text, generous, ocr=True)["inc_gst"]
+        assert capture is not None
+        assert parse_money(capture.value) == expected
+
+    native_text = "Total: $12.34 | GST 1.23"
+    assert extract_fields(native_text, generous)["inc_gst"] == "12.34"
+    assert parse_money(extract_fields(native_text, generous, ocr=True)["inc_gst"]) == Decimal("12.34")
+
+    # A permissive prefix may skip '(' or '-$', but uncaptured signs and
+    # parentheses are still rejected.
+    permissive = pack()
+    permissive["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t($-]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    for label in ("Total:", "T0tal:"):
+        for token in ("(12.34)", "-$12.34"):
+            text = f"{label} {token}"
+            assert extract_field_captures(text, permissive, ocr=True)["inc_gst"] is None
+            assert extract_fields(text, permissive, ocr=True)["inc_gst"] is None
+
+    # A split numeric fragment before the capture is still a corrupt token.
+    split = pack()
+    split["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*[0-9]+ +([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    assert extract_field_captures("T0tal: 12 34.56", split, ocr=True)["inc_gst"] is None
+
+    # An exact capture that fails token safety is final: no fallback rescue.
+    poisoned = pack()
+    poisoned["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    text = "Total: 12.34x\nT0tal: 99.99"
+    assert extract_field_captures(text, poisoned, ocr=True)["inc_gst"] is None
+    assert extract_fields(text, poisoned, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_structured_amounts():
+    shipped = next(pack for pack in load_packs() if pack["id"] == "clifford-hallam")
+    markup = "100.00 10.00 110.00 Totals in AUD"
+    fields = extract_fields(markup, shipped, ocr=True)
+    assert tuple(fields[key] for key in ("ex_gst", "gst", "inc_gst")) == ("100.00", "10.00", "110.00")
+
+    vendor = pack()
+    for name, group in (("ex_gst", 1), ("gst", 2), ("inc_gst", 3)):
+        vendor["fields"][name] = {
+            "regex": r"Code 015: *([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2})",
+            "group": group,
+            "ocr_fallback": {
+                "anchor": "Code 015:",
+                "value_regex": r" *([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2}) +([0-9]+\.[0-9]{2})",
+                "group": group,
+            },
+        }
+    fields = extract_fields("Code O l S: 100.00 10.00 110.00", vendor, ocr=True)
+    assert tuple(fields[key] for key in ("ex_gst", "gst", "inc_gst")) == ("100.00", "10.00", "110.00")
+
+
+@pytest.mark.parametrize('mode', ['siblings', 'fallback', 'separate'])
+def test_ocr_currency_columns(mode):
+    vendor = pack()
+    names = ('ex_gst', 'gst', 'inc_gst')
+    amount = r'\$?([\d,]+\.\d{2})'
+    row = ' '.join([amount] * 3)
+    if mode == 'separate':
+        for index, name in enumerate(names):
+            vendor['fields'][name] = r'Totals ' + r'\$?[\d,]+\.\d{2} ' * index + amount
+        text = 'Totals $100.00 $10.00 $110.00'
+    else:
+        for index, name in enumerate(names, 1):
+            vendor['fields'][name] = {
+                'regex': 'Totals ' + row,
+                'group': index,
+                'ocr_fallback': {'anchor': 'Totals', 'value_regex': ' ' + row, 'group': index},
+            }
+        label = 'T0tals' if mode == 'fallback' else 'Totals'
+        text = f'{label} $100.00 $10.00 $110.00'
+    captures = extract_field_captures(text, vendor, ocr=True)
+    for name, expected in zip(names, ('100.00', '10.00', '110.00'), strict=True):
+        capture = captures[name]
+        assert capture is not None
+        assert capture.value == expected
+        assert capture.span == (text.index('$' + expected) + 1, text.index('$' + expected) + 1 + len(expected))
+
+
+@pytest.mark.parametrize(("text", "expr", "expected"), [
+    ("Total ($) 110.00", r"Total \(\$\) +([0-9.]+)", "110.00"),
+    ("Total is 110.00", r"Total is +([0-9.]+)", "110.00"),
+    ("Total: 110.00 + GST", r"Total: +([0-9.]+)", "110.00"),
+    ("GST 10% $10.00", r"GST 10%\s+\$?([\d,]+\.\d{2})", "10.00"),
+    ("Total: A$110.00", r"Total:\s*A?\$([\d,]+\.\d{2})", "110.00"),
+])
+def test_ocr_amount_labels(text, expr, expected):
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = expr
+    assert extract_fields(text, vendor, ocr=True)["inc_gst"] == expected
+
+
+def test_ocr_amount_labels_rejects_sign_before_currency_alias():
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = r"Total:\s*-?A?\$([\d,]+\.\d{2})"
+    assert extract_field_captures("Total: -A$12.34", vendor, ocr=True)["inc_gst"] is None
+    assert extract_fields("Total: -A$12.34", vendor, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_partial_peer_capture_does_not_validate_neighbor():
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = r"Total: (\d+\.\d{2})"
+    vendor["fields"]["gst"] = r" (\d+)BAD"
+    captures = extract_field_captures("Total: 12.34 56BAD", vendor, ocr=True)
+    assert captures["inc_gst"] is None
+    assert captures["gst"] is None
+
+
+@pytest.fixture
+def ocr_pdf(tmp_path):
+    path = tmp_path / "synthetic-image.pdf"
+    path.write_bytes(image_only_pdf())
+    return path
+
+
+def _inspect_pdf(monkeypatch, pdf_type, markdown, page_count=1):
+    inspected = SimpleNamespace(pdf_type=pdf_type, markdown=markdown, page_count=page_count, confidence=0.98)
+    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(process_pdf=lambda _: inspected))
+
+
+def _fake_ocr(pages, *, weak_line=None, score=0.79, engine="fake", version="1.2"):
+    rendered = []
+
+    def render(path, index):
+        rendered.append((path, index))
+        return index
+
+    def recognize(index):
+        return OCRResult(engine, version, tuple(
+            OCRLine(line, score if line == weak_line else 0.80) for line in pages[index]
+        ))
+
+    return OCRBackend(render, recognize), rendered
+
+
+def _unexpected_adapter(*args):
+    pytest.fail("unexpected OCR adapter or fallback call")
+
+
+@pytest.mark.parametrize("pdf_type", ["scanned", "image_based", "image-based", "image", "image-only", "image_only"])
+def test_image_only_source_gate(monkeypatch, ocr_pdf, pdf_type):
+    _inspect_pdf(monkeypatch, pdf_type, "native decoy")
+    with pytest.raises(SourceError) as error:
+        read_source(ocr_pdf)
+    assert error.value.code == "image_only_pdf"
+
+    backend, rendered = _fake_ocr([["Line one"]])
+    source = read_source(ocr_pdf, ocr_backend=backend)
+    assert source.text == "Line one"
+    assert source.provenance["text_source"] == "ocr"
+    assert rendered == [(ocr_pdf, 0)]
+
+
+@pytest.mark.parametrize("pdf_type", ["text", "text_based", "mixed"])
+@pytest.mark.parametrize("markdown", ["Native text", None])
+def test_image_only_source_never_ocr_native(monkeypatch, ocr_pdf, pdf_type, markdown):
+    _inspect_pdf(monkeypatch, pdf_type, markdown)
+    backend = OCRBackend(_unexpected_adapter, _unexpected_adapter)
+    if markdown is None:
+        with pytest.raises(SourceError) as error:
+            read_source(ocr_pdf, ocr_backend=backend)
+        assert error.value.code == "source_unreadable"
+    else:
+        source = read_source(ocr_pdf, ocr_backend=backend)
+        assert source.text == markdown
+        assert source.provenance == {"source_type": "pdf", "pdf_type": pdf_type, "confidence": 0.98}
+        assert source.scored_lines == ()
+
+
+def test_image_only_source_real_inspector(ocr_pdf):
+    with pytest.raises(SourceError) as error:
+        read_source(ocr_pdf)
+    assert error.value.code == "image_only_pdf"
+    backend, rendered = _fake_ocr([[" Line one ", "Line two"]])
+    source = read_source(ocr_pdf, ocr_backend=backend)
+    assert source.provenance["pdf_type"] in {"scanned", "image_based"}
+    assert source.text == "Line one\nLine two"
+    assert [(line.start, line.end, line.score) for line in source.scored_lines] == [(0, 8, 0.80), (9, 17, 0.80)]
+    assert rendered == [(ocr_pdf, 0)]
+
+
+@pytest.mark.parametrize(("weak_line", "low"), [
+    ("ABN: 69 166 626 428", True),
+    ("Invoice Number: INV-7", True),
+    ("Invoice Date: 10/01/2026", True),
+    ("Ex GST: 100.01", True),
+    ("GST: 10.02", True),
+    ("T0tal: 110.03", True),
+    ("Reference copy: INV-7", False),
+    ("Buyer ABN: 46 138 739 580", False),
+    (None, False),
+])
+def test_scored_ocr_key_confidence(monkeypatch, ocr_pdf, weak_line, low):
+    _inspect_pdf(monkeypatch, "scanned", None, page_count=2)
+    text = invoice_text(total="110.03").replace("100.00", "100.01").replace("10.00", "10.02").replace("Total:", "T0tal:")
+    lines = ["Reference copy: INV-7", *text.splitlines()]
+    backend, rendered = _fake_ocr([lines[:7], lines[7:]], weak_line=weak_line)
+    vendor = pack()
+    vendor["fields"]["inc_gst"]["ocr_fallback"] = {"anchor": "Total:", "value_regex": r"[ \t]*([\d,.]+)"}
+
+    result = process(ocr_pdf, packs=[vendor], entities=ENTITIES, ocr_backend=backend)
+    assert result.accepted, result.exception
+    assert rendered == [(ocr_pdf, 0), (ocr_pdf, 1)]
+    assert tuple(result.fields[key] for key in ("ex_gst", "gst", "inc_gst")) == (
+        Decimal("100.01"), Decimal("10.02"), Decimal("110.03"),
+    )
+    assert (result.fields["confidence"], result.fields["confidence_band"], result.fields["review_state"]) == (
+        (59, "Low", "unconfirmed") if low else (79, "Medium", "unconfirmed")
+    )
+    assert result.fields["confidence_reasons"] == ("ocr; low_score_key_line" if low else "ocr")
+    assert (result.provenance["text_source"], result.provenance["ocr_engine"], result.provenance["ocr_engine_version"],
+            result.provenance["extraction_method"]) == ("ocr", "fake", "1.2", "pack")
+
+
+def test_scored_ocr_credit_ledgers_exact_cents(monkeypatch, ocr_pdf, tmp_path):
+    _inspect_pdf(monkeypatch, "scanned", None)
+    text = invoice_text(total="-110.00").replace("Tax Invoice", "ADJUSTMENT NOTE")
+    text = text.replace("Ex GST: 100.00", "Ex GST: -100.00").replace("GST: 10.00", "GST: -10.00")
+    backend, _ = _fake_ocr([[*text.splitlines(), "Original Invoice: INV-6"]])
+    vendor = pack()
+    for name in ("ex_gst", "gst", "inc_gst"):
+        vendor["fields"][name]["regex"] = vendor["fields"][name]["regex"].replace(r"([\d,.]+)", r"(-?[\d,.]+)")
+    vendor["fields"]["ref_invoice"] = r"Original Invoice: ([A-Z0-9-]+)"
+    result = process(ocr_pdf, packs=[vendor], entities=ENTITIES, ocr_backend=backend)
+    assert result.accepted and result.kind == "credit_note"
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    assert ledger.process(result, ocr_pdf.read_bytes()).state == "ledgered"
+    [row] = ledger.table_rows("Invoices")
+    assert (row["total_cents"], row["confidence"], row["review_state"], row["text_source"]) == (
+        -11000, 79, "unconfirmed", "ocr",
+    )
+    ledger.close()
+
+
+@pytest.mark.parametrize(("stage", "category"), [
+    ("renderer", "ocr_render_failed"),
+    ("engine", "ocr_engine_failed"),
+    ("metadata", "ocr_invalid_result"),
+    ("score", "ocr_invalid_result"),
+])
+def test_scored_ocr_bad_adapter(monkeypatch, ocr_pdf, tmp_path, stage, category):
+    _inspect_pdf(monkeypatch, "scanned", None)
+    canary = "raw private OCR canary"
+
+    def fail(*args):
+        raise RuntimeError(canary)
+
+    backend, _ = _fake_ocr([["Tax Invoice"]], weak_line="Tax Invoice", score=float("nan") if stage == "score" else 0.8,
+                           engine=canary if stage == "metadata" else "fake")
+    if stage == "renderer":
+        backend = OCRBackend(fail, _unexpected_adapter)
+    elif stage == "engine":
+        backend = OCRBackend(backend.render_page, fail)
+    result = process(ocr_pdf, packs=[pack()], entities=ENTITIES, ocr_backend=backend)
+    assert not result.accepted and result.exception.code == category
+    assert canary not in str(result.to_dict()) and ocr_pdf.name not in str(result.to_dict())
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    assert ledger.process(result, ocr_pdf.read_bytes()).state == "exception"
+    assert not ledger.table_rows("Invoices")
+    ledger.close()
+
+
+@pytest.mark.parametrize("score", [False, -0.01, 1.01, float("inf"), "0.90"])
+def test_scored_ocr_invalid_scores(monkeypatch, ocr_pdf, score):
+    _inspect_pdf(monkeypatch, "scanned", None)
+    backend, _ = _fake_ocr([["Tax Invoice"]], weak_line="Tax Invoice", score=score)
+    with pytest.raises(SourceError) as error:
+        read_source(ocr_pdf, ocr_backend=backend)
+    assert error.value.code == "ocr_invalid_result"
+
+
+@pytest.mark.parametrize(("old", "new", "category", "failed_check"), [
+    ("Total: 110.00", "Total: 119.00", "validation_failed", "total"),
+    ("ABN: 69 166 626 428\n", "", "validation_failed", "abn"),
+    ("69 166 626 428", "69 166 626 42O", "validation_failed", "abn"),
+    ("69 166 626 428", "69 166 626 429", "vendor_not_found", None),
+])
+def test_scored_ocr_rail_rejects(monkeypatch, ocr_pdf, tmp_path, old, new, category, failed_check):
+    _inspect_pdf(monkeypatch, "scanned", None)
+    backend, _ = _fake_ocr([invoice_text().replace(old, new).splitlines()])
+    result = process(ocr_pdf, packs=[pack()], entities=ENTITIES, fallback=SimpleNamespace(extract=_unexpected_adapter),
+                     ocr_backend=backend)
+    assert not result.accepted and result.exception.code == category
+    if failed_check is None:
+        assert result.exception.detail == "abn_not_configured"
+        assert not result.verdicts
+    else:
+        assert failed_check in {verdict.code for verdict in result.verdicts if not verdict.ok}
+        assert all(not verdict.evidence for verdict in result.verdicts)
+    ledger = Ledger(":memory:", archive=tmp_path / "archive")
+    assert ledger.process(result, ocr_pdf.read_bytes()).state == "exception"
+    assert not ledger.table_rows("Invoices")
+    ledger.close()

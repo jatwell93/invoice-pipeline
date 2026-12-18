@@ -34,6 +34,7 @@ class PayRunLine:
     outstanding_cents: int
     currency: str
     score: int | None
+    text_source: str
     placement: Placement
     why: str
     statement_flag: str | None
@@ -185,6 +186,7 @@ def _line(
         supplier_id=row["supplier_id"], supplier_name=row["supplier_name"] or row["supplier_id"],
         invoice_date=invoiced, due=due, printed_due=printed or row["due_date"],
         outstanding_cents=outstanding, currency=row["currency"], score=row["confidence"],
+        text_source=row["text_source"],
         placement=placement, why="; ".join(why), statement_flag=flag,
         answer=row["answer"] if current else None,
         last_answer=f"{earlier} ({month_label(row['answer_month'])})" if earlier else None,

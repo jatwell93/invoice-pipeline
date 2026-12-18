@@ -87,3 +87,75 @@ python3 scripts/redact_diagnose.py FILE.pdf --try-redact
 - The first form shows page structure (boxes, annotation kinds, font kinds) and, for each deny-list line found in the page text, whether the search can locate it.
 - `--try-redact` redacts the file in memory with several removal settings and reports what remains, with the position of each leftover occurrence and shapes (`A` upper, `a` lower, `9` digit) of the text at that spot before and after.
 - Output is safe to paste, but shapes reveal word lengths and capitalisation.
+
+## Local OCR comparison
+
+Only the owner runs this comparison on real documents (NU-14). Run it locally
+with trusted offline adapters; use only synthetic data for development.
+The command uses the production vendor packs and validation rail. It does not
+create, open, or update a ledger.
+
+```sh
+python -m scripts.ocr_compare --folder FOLDER --labels MANIFEST.json \
+  --adapter adapter_a:backend --adapter adapter_b:backend
+```
+
+Run from the repository root in the project environment. Each adapter argument
+names an importable local module and an attribute holding a `pipeline.ocr.OCRBackend`.
+Its renderer accepts a PDF path and zero-based page index. Its `ocr(image)` returns
+an `OCRResult` with engine and version tokens and a tuple of scored `OCRLine`s in
+reading order. Adapters must run synchronously and locally and must not log,
+upload, or write document data. No adapter is selected or installed by this command.
+
+The labels manifest lists the buyer entities and the documents to compare. Use
+unique opaque IDs of the form `doc-1`; do not encode supplier or invoice identifiers
+in them. File names are relative to the supplied folder and must be simple
+basenames. Only listed files are attempted, in manifest order. An example with
+invented values:
+
+```json
+{
+  "entities": [{"id": "example", "name": "Example Buyer", "abn": "46138739580"}],
+  "documents": [
+    {
+      "id": "doc-1",
+      "file": "example-invoice.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-1",
+        "invoice_date": "2026-01-10",
+        "supplier_abn": "69166626428",
+        "ex_gst": 10000,
+        "gst": 1000,
+        "inc_gst": 11000
+      }
+    },
+    {"id": "doc-2", "file": "example-statement.pdf", "kind": "non_invoice"}
+  ]
+}
+```
+
+Use `credit_note` for credits and `non_invoice` without fields for statements
+or other decoys. Money labels are signed integer cents: the total must be
+positive for invoices and negative for credits. Dates are `YYYY-MM-DD`, and
+ABNs are 11-digit strings.
+
+- Output is JSON with positional IDs (`engine-1` is the first adapter), document
+  IDs, counts, rates, and per-document wall-clock time in milliseconds. It does
+  not include paths, file names, text, label values, or adapter diagnostics.
+- Exact match counts every labelled invoice/credit field; a missing candidate or
+  field is a miss. Digit edits count substitutions, insertions, and deletions in
+  normalized digit strings where both values have digits. The report includes
+  the number of values compared and the reference digit count, which is the
+  digit-edit rate denominator. Insertions can make this rate exceed one.
+- Rail rejection rates use invoice/credit rail attempts; the wrong-value rate
+  uses rail-passing documents. A mismatched kind or key field counts as wrong.
+  Pre-rail failures, unsupported/native or
+  unreadable inputs, adapter failures, and recognized non-invoice results are
+  visible separately. A zero denominator produces `null`. Successful command
+  execution, zero coverage, or all rejections do not show that an engine passed.
+- Apply the plan's decision rule only on the intended corpus with meaningful
+  coverage. If both engines have zero rail-passing wrong values, record their
+  installed size and setup effort on the owner's machine manually and choose the
+  easier one to install and run. If neither passes, keep the documents in
+  exceptions for manual entry and revisit the plan.
