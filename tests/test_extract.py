@@ -15,7 +15,13 @@ from pipeline.llm import Fallback
 from pipeline.money import parse_money
 from pipeline.sources import read_source
 from pipeline.validation import business_key
-from pipeline.vendors import load_packs, match_vendor_evidence, validate_pack
+from pipeline.vendors import (
+    extract_field_captures,
+    extract_fields,
+    load_packs,
+    match_vendor_evidence,
+    validate_pack,
+)
 
 VENDOR_ABN = "69166626428"
 ENTITY_ABN = "46138739580"
@@ -205,3 +211,224 @@ def test_watched_folder_end_to_end_and_cli(monkeypatch, tmp_path, capsys):
     assert results["invoice.pdf"].accepted and not results["broken.ods"].accepted
     assert main([str(tmp_path)]) == 0
     assert '"file": "invoice.pdf"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fallback", [
+    None,
+    "anchor",
+    42,
+    {},
+    {"anchor": "Code:", "value_regex": r"\d+", "extra": True},
+    {"value_regex": r"\d+"},
+    {"anchor": "Code:"},
+    {"anchor": "   ", "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": "  "},
+    {"anchor": 42, "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": 42},
+    {"anchor": "first\nsecond", "value_regex": r"\d+"},
+    {"anchor": "Code:", "value_regex": "("},
+    {"anchor": "Code:", "value_regex": r"Code"},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": True},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": 0},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": -1},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": 2},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": "1"},
+    {"anchor": "Code:", "value_regex": r"([\d.]+)", "group": "missing"},
+])
+def test_ocr_fallback_descriptor_validation(fallback):
+    broken = pack()
+    broken["fields"]["invoice_number"] = {
+        "regex": r"Invoice Number:\s*([A-Z0-9-]+)",
+        "ocr_fallback": fallback,
+    }
+    with pytest.raises(ValueError, match="vendor_pack_invalid_ocr_fallback:invoice_number"):
+        validate_pack(broken)
+
+
+def test_ocr_fallback_valid_descriptors():
+    default = pack()
+    default["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    assert validate_pack(default) == default
+    text = "Code O15.: INV-D1"
+    capture = extract_field_captures(text, default, ocr=True)["invoice_number"]
+    assert capture.value == "INV-D1"
+    assert capture.span == (text.index("INV-D1"), text.index("INV-D1") + len("INV-D1"))
+
+    named = pack()
+    named["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {
+            "anchor": "Code 015.:",
+            "value_regex": r"[ \t]*(?P<num>[\w-]+)",
+            "group": "num",
+        },
+    }
+    assert validate_pack(named) == named
+    assert extract_field_captures(text, named, ocr=True)["invoice_number"].value == "INV-D1"
+
+    second = pack()
+    second["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {
+            "anchor": "Code 015.:",
+            "value_regex": r"[ \t]*([A-Z]+)-([0-9]+)",
+            "group": 2,
+        },
+    }
+    assert validate_pack(second) == second
+    pair = "Code O15.: AB-12"
+    assert extract_field_captures(pair, second, ocr=True)["invoice_number"].value == "12"
+
+
+def test_ocr_fallback_preserves_spans():
+    vendor = pack()
+    vendor["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    for found_anchor in ("Code O15.:", "Code 0l5.:", "Code 01S.:", "Code 0 1 5.:", "cOdE O1 S.:"):
+        text = f"INV-OlS\r\n{found_anchor} INV-OlS\r\n"
+        capture = extract_field_captures(text, vendor, ocr=True)["invoice_number"]
+        assert capture.value == "INV-OlS"
+        assert capture.span == (text.rindex("INV-OlS"), text.rindex("INV-OlS") + len("INV-OlS"))
+        assert extract_fields(text, vendor, ocr=True)["invoice_number"] == "INV-OlS"
+        assert extract_fields(text, vendor)["invoice_number"] is None
+        assert extract_fields(text, pack(), ocr=True)["invoice_number"] is None
+
+    # The fallback never bridges a line break, even when the value pattern could.
+    bridged = pack()
+    bridged["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"\s*([\w-]+)"},
+    }
+    across = "Code OlS.:\nINVOICE-2"
+    assert extract_field_captures(across, bridged, ocr=True)["invoice_number"] is None
+    assert extract_fields(across, bridged, ocr=True)["invoice_number"] is None
+
+    # Letters cannot gain the digit gap, '.' stays literal, and the anchor
+    # cannot hide inside a larger word.
+    for bad_anchor in ("Co de O15.:", "Code 015x:", "XCode O15.:"):
+        text = f"INV-X\r\n{bad_anchor} INV-X\r\n"
+        assert extract_field_captures(text, vendor, ocr=True)["invoice_number"] is None
+        assert extract_fields(text, vendor, ocr=True)["invoice_number"] is None
+
+    # An exact match always wins, even when a fallback anchor comes first.
+    precedence = "Code OlS.: DECOY\nCode 015.: EXACT"
+    assert extract_fields(precedence, vendor, ocr=True)["invoice_number"] == "EXACT"
+    assert extract_field_captures(precedence, vendor, ocr=True)["invoice_number"].value == "EXACT"
+
+    # value_regex is matched from the anchor end, never searched.
+    searched = pack()
+    searched["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *([\w-]+)",
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*prefix[ \t]*([\w-]+)"},
+    }
+    decoy = "Code O15.: junk prefix INV-9"
+    assert extract_field_captures(decoy, searched, ocr=True)["invoice_number"] is None
+    assert extract_fields(decoy, searched, ocr=True)["invoice_number"] is None
+
+    # An explicit exact group still applies on the unchanged path.
+    grouped = pack()
+    grouped["fields"]["invoice_number"] = {
+        "regex": r"Code 015\.: *(\w+) *([\w-]+)",
+        "group": 2,
+        "ocr_fallback": {"anchor": "Code 015.:", "value_regex": r"[ \t]*([\w-]+)"},
+    }
+    pair_text = "Code 015.: AB INV-2"
+    assert extract_fields(pair_text, grouped)["invoice_number"] == "INV-2"
+    assert extract_field_captures(pair_text, grouped, ocr=True)["invoice_number"].value == "INV-2"
+
+
+@pytest.mark.parametrize(("anchor", "observed"), [("LOT S:", "L0T 5:"), ("L0T 5:", "LOT S:")])
+def test_ocr_fallback_matches_uppercase_confusables(anchor, observed):
+    vendor = pack()
+    vendor["fields"]["invoice_number"] = {
+        "regex": r"Invoice Number: *([\w-]+)",
+        "ocr_fallback": {"anchor": anchor, "value_regex": r" *([\w-]+)"},
+    }
+    assert extract_fields(f"{observed} INV-5", vendor, ocr=True)["invoice_number"] == "INV-5"
+
+
+@pytest.mark.parametrize("label", ["Total:", "T0tal:"])
+@pytest.mark.parametrize("token", [
+    "12O.34", "12.34x", "12.345", "12,34.56", "12:34", "12 34.56", "12.34-", "12.34\u00a056\u00a0AUD", "12.34 56BAD",
+])
+def test_ocr_amount_rejects_partial_or_corrupted_token(label, token):
+    vendor = pack()
+    vendor["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    text = f"{label} {token}"
+    assert extract_field_captures(text, vendor, ocr=True)["inc_gst"] is None
+    assert extract_fields(text, vendor, ocr=True)["inc_gst"] is None
+
+
+def test_ocr_amount_accepts_only_complete_lexemes():
+    generous = pack()
+    generous["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*([()$+\-.,0-9]+)",
+        },
+    }
+    for text, expected in (
+        ("T0tal: $1,234.56", Decimal("1234.56")),
+        ("T0tal: (1234.50)", Decimal("-1234.50")),
+        ("T0tal: 12.34 | GST 1.23", Decimal("12.34")),
+        ("T0tal: 12.34\nT0tal: 56.78", Decimal("12.34")),
+    ):
+        capture = extract_field_captures(text, generous, ocr=True)["inc_gst"]
+        assert capture is not None
+        assert parse_money(capture.value) == expected
+
+    native_text = "Total: $12.34 | GST 1.23"
+    assert extract_fields(native_text, generous)["inc_gst"] == "12.34"
+    assert parse_money(extract_fields(native_text, generous, ocr=True)["inc_gst"]) == Decimal("12.34")
+
+    # A permissive prefix may skip '(' or '-$', but uncaptured signs and
+    # parentheses are still rejected.
+    permissive = pack()
+    permissive["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t($-]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    for label in ("Total:", "T0tal:"):
+        for token in ("(12.34)", "-$12.34"):
+            text = f"{label} {token}"
+            assert extract_field_captures(text, permissive, ocr=True)["inc_gst"] is None
+            assert extract_fields(text, permissive, ocr=True)["inc_gst"] is None
+
+    # A split numeric fragment before the capture is still a corrupt token.
+    split = pack()
+    split["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*[0-9]+ +([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    assert extract_field_captures("T0tal: 12 34.56", split, ocr=True)["inc_gst"] is None
+
+    # An exact capture that fails token safety is final: no fallback rescue.
+    poisoned = pack()
+    poisoned["fields"]["inc_gst"] = {
+        "regex": r"Total:\s*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        "ocr_fallback": {
+            "anchor": "Total:",
+            "value_regex": r"[ \t]*\$?([0-9]+(?:\.[0-9]{1,2})?)",
+        },
+    }
+    text = "Total: 12.34x\nT0tal: 99.99"
+    assert extract_field_captures(text, poisoned, ocr=True)["inc_gst"] is None
+    assert extract_fields(text, poisoned, ocr=True)["inc_gst"] is None
