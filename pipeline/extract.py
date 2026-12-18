@@ -247,10 +247,16 @@ def process(
     return ExtractionResult(True, kind, fields, provenance, verdicts)
 
 
-def process_folder(folder: str | Path, packs: list[dict[str, Any]] | None = None, entities: list[dict[str, Any]] | None = None) -> dict[str, ExtractionResult]:
+def process_folder(
+    folder: str | Path, packs: list[dict[str, Any]] | None = None, entities: list[dict[str, Any]] | None = None,
+    *, ocr_backend: OCRBackend | None = None,
+) -> dict[str, ExtractionResult]:
     root = Path(folder)
     allowed = {".pdf", ".ods", ".xlsx"}
-    return {path.name: process(path, packs=packs, entities=entities) for path in sorted(root.iterdir()) if path.suffix.casefold() in allowed}
+    return {
+        path.name: process(path, packs=packs, entities=entities, ocr_backend=ocr_backend)
+        for path in sorted(root.iterdir()) if path.suffix.casefold() in allowed
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
