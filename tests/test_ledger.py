@@ -891,3 +891,76 @@ def test_recover_adopt_unlinked_requires_unsettled_occurrence(
     assert open_row["state"] == "ledgered"
     assert open_row["archive_reference"] is not None
     ledger.close()
+
+
+@pytest.mark.parametrize(
+    "entry_point",
+    ["ledger", "create_schema", "create_schema_autocommit", "create_schema_managed"],
+)
+def test_legacy_database_gets_ocr_provenance(tmp_path: Path, entry_point: str) -> None:
+    db_path = tmp_path / "legacy.db"
+    ledger = Ledger(db_path, archive=tmp_path / "archive")
+    ledger.process(_invoice(), b"legacy-bytes", source_identity="lg1", document_id="dlg1")
+    legacy = dict(ledger.table_rows("Invoices")[0])
+    columns = {row[1] for row in ledger.connection.execute("PRAGMA table_info(Invoices)")}
+    for name in ("text_source", "ocr_engine", "ocr_engine_version"):
+        if name in columns:
+            ledger.connection.execute(f"ALTER TABLE Invoices DROP COLUMN {name}")
+    ledger.connection.commit()
+    ledger.close()
+    for name in ("text_source", "ocr_engine", "ocr_engine_version"):
+        legacy.pop(name, None)
+    expected = {**legacy, "text_source": "native", "ocr_engine": None, "ocr_engine_version": None}
+
+    for attempt in range(2):
+        if entry_point == "ledger":
+            reopened = Ledger(db_path, archive=tmp_path / "archive")
+            row = reopened.table_rows("Invoices")[0]
+            reopened.close()
+        else:
+            if entry_point == "create_schema":
+                connection = sqlite3.connect(db_path)
+            else:
+                if not hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"):
+                    pytest.skip("sqlite3.connect(autocommit=...) requires Python 3.12+")
+                connection = sqlite3.connect(
+                    db_path, autocommit=(entry_point == "create_schema_autocommit"),
+                )
+            connection.row_factory = sqlite3.Row
+            create_schema(connection)
+            assert connection.in_transaction == (entry_point == "create_schema_managed")
+            row = connection.execute("SELECT * FROM Invoices").fetchone()
+            connection.close()
+        assert dict(row) == expected
+        if attempt == 0:
+            raw = sqlite3.connect(db_path)
+            raw.row_factory = sqlite3.Row
+            persisted = raw.execute("SELECT * FROM Invoices").fetchone()
+            raw.close()
+            assert dict(persisted) == expected
+
+
+def test_ocr_provenance_survives_terminal_write_recovery(tmp_path: Path) -> None:
+    db_path = tmp_path / "ocr-recovery.db"
+    archive_root = tmp_path / "archive"
+    ledger = Ledger(db_path, archive=archive_root)
+    result = _invoice(confidence=79, confidence_band="Medium", review_state="unconfirmed")
+    result.provenance.update(text_source="ocr", ocr_engine="fake", ocr_engine_version="1.2")
+    with pytest.raises(CrashSimulation):
+        ledger.process(
+            result, b"ocr-bytes", source_identity="ocr1", document_id="docr1", fail_terminal_write=True,
+        )
+    assert ledger.table_rows("Invoices") == []
+    ledger.close()
+
+    restarted = Ledger(db_path, archive=archive_root)
+    assert [item.state for item in restarted.recover()] == ["ledgered"]
+    assert restarted.recover() == []
+    replay = restarted.process(result, b"ocr-bytes", source_identity="ocr1", document_id="docr1")
+    assert replay.state == "ledgered"
+    [row] = restarted.table_rows("Invoices")
+    assert (
+        row["extraction_method"], row["text_source"], row["ocr_engine"], row["ocr_engine_version"],
+        row["confidence"], row["confidence_band"], row["review_state"], row["total_cents"],
+    ) == ("pack", "ocr", "fake", "1.2", 79, "Medium", "unconfirmed", 11000)
+    restarted.close()

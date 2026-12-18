@@ -6,6 +6,7 @@ import hashlib
 import io
 from contextlib import closing
 from datetime import date, datetime
+from decimal import Decimal
 
 import pytest
 from payrun_helpers import (
@@ -15,13 +16,16 @@ from payrun_helpers import (
     add_invoice,
     add_payment,
     add_statement,
+    edit,
     read_sheet,
     run,
 )
 
 from pipeline import payrun
 from pipeline.bank import import_nab_csv
+from pipeline.documents import ExtractionResult
 from pipeline.ledger import Ledger
+from pipeline.payrun_import import import_payrun
 
 
 @pytest.fixture
@@ -469,3 +473,43 @@ def test_suppliers_sharing_a_name_keep_their_own_heading_and_terms(ledger, tmp_p
     view = read_sheet(run(ledger, tmp_path / "out").path)
     amounts = {heading: row.values["Recommended"] for (_, heading), row in view.suppliers.items()}
     assert amounts == {"Same Name (EOM+30)": dollars(1000), "Same Name (net14)": dollars(2000)}
+
+
+def test_ocr_confidence_does_not_change_payrun_placement(ledger, tmp_path):
+    add_invoice(ledger, "NATIVE", 10000, date(2027, 1, 15))
+    total = Decimal("100.00")
+    ocr = ExtractionResult(
+        True, "invoice",
+        {
+            "entity": "Store A", "entity_id": "store-a",
+            "supplier": "Acme", "supplier_id": "acme",
+            "invoice_number": "OCR-1", "invoice_date": date(2027, 1, 15),
+            "ex_gst": total, "gst": Decimal(0), "inc_gst": total,
+            "confidence": 79, "confidence_band": "Medium", "review_state": "unconfirmed",
+        },
+        {
+            "path": "ocr.pdf", "extraction_method": "pack",
+            "text_source": "ocr", "ocr_engine": "fake", "ocr_engine_version": "1.2",
+        },
+    )
+    assert ledger.process(ocr, b"ocr-source", source_identity="ocr-src").state == "ledgered"
+
+    first = run(ledger, tmp_path / "out")
+    view = read_sheet(first.path)
+
+    assert recommended(view) == {"NATIVE"}
+    assert view.lines["NATIVE"].values["Confidence"] == "90 High"
+    ocr_line = view.lines["OCR-1"]
+    assert ocr_line.block == "check_first"
+    assert ocr_line.values["Confidence"] == "79 Medium (OCR)"
+    assert ocr_line.values["Y/N"] is None
+
+    imported = import_payrun(
+        ledger, edit(first.path, tmp_path / "answered.xlsx", {"NATIVE": "Y"}, notes={"NATIVE": "check bank"}),
+    )
+    assert (imported.status, imported.applied) == ("imported", 2)
+    again = read_sheet(run(ledger, tmp_path / "out").path)
+    assert again.lines["NATIVE"].values["Y/N"] == "Y"
+    assert again.lines["NATIVE"].values["Notes"] == "check bank"
+    assert again.lines["OCR-1"].block == "check_first"
+    assert again.lines["OCR-1"].values["Y/N"] is None
