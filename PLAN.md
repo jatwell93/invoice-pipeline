@@ -1,8 +1,8 @@
 # Invoice Pipeline Plan
 
-**Updated:** 18 December 2026
+**Updated:** 25 December 2026
 **Development workflow:** All work runs through t3code.
-**Current milestone:** Steps 1-8a are merged on `main`; Step 8b (`ocr`) is next.
+**Current milestone:** Step 8b is complete. Next is the owner's CH2 OCR comparison and engine decision (Step 8c, NU-17). OCR remains disabled for intake.
 
 ---
 
@@ -22,7 +22,7 @@ Three findings since rev. 2 collapse most of the original design's cost:
 
 ## 2. Target architecture (single Python service)
 
-This section describes the target. See §8 for what is implemented and §13 for owner sign-off. The LLM fallback is a stub; OCR and alert delivery are not in the current implementation.
+This section describes the target. See §8 for what is implemented and §13 for owner sign-off. The LLM fallback is a stub. OCR is available for the owner-run comparison only; intake OCR and alert delivery are not enabled.
 
 ```
 watched folder (v1 dev) / invoices mailbox (IMAP poll, every N min)
@@ -83,10 +83,10 @@ A failed rail check is never a low-confidence ledger row; it is an exception. Lo
 
 **Planned LLM fallback (NU-11):** Gemini flash (australia-southeast1) for template misses and low-confidence extractions — cents/month at this volume. Output is untrusted and accepted only through the same validation rail. **LLM-extracted rows are flagged `unconfirmed` in the ledger and exceptions view until the owner confirms them or a pack is added.** On a successful fallback the service drafts a candidate pack for the owner to approve, so the fallback shrinks over time.
 
-**OCR stage (image-only PDFs, after the native-text thin path):** one main supplier sends invoices as image-only PDFs, roughly 10–15% of volume. Until NU-14 and the §7 engine comparison are complete, image-only documents go to exceptions without blocking native-text go-live. The images are clean renders of the same layout as the supplier's text PDFs, with no scan degradation, so OCR accuracy should be high once enabled.
+**OCR stage (image-only PDFs, after the native-text thin path):** CH2 is the only supplier sending image-only invoices, roughly 10–15% of volume. Until NU-14 and the §7 engine comparison are complete, image-only documents go to exceptions without blocking native-text go-live. The images are clean renders of the same layout as the supplier's text PDFs, with no scan degradation, so OCR accuracy should be high once enabled.
 
 - **When it runs:** only when pdf-inspector finds no usable text layer. Documents with a usable text layer never go through OCR, including `mixed` ones such as `example_1`.
-- **Engine:** local only, so nothing leaves the machine. Candidates are PaddleOCR (`PaddleOCR().predict()` returns `rec_texts` and `rec_scores`; needs the `paddlepaddle` runtime and a first-run model download) and Tesseract (lighter to install). v1 ships one of them behind a single `ocr(image) -> lines + scores` function, chosen by the comparison in §7.
+- **Engine:** local only, so nothing leaves the machine. The owner compares the opt-in Tesseract and pdf-inspector adapters through the same `OCRBackend` contract (§7). No engine is selected by default.
 - **Output:** the OCR text is turned into the same markdown shape as the text path, then goes through the same vendor pack, entity match and validation rail. Packs for OCR-only suppliers use anchors tolerant of OCR misreads (`O`/`0`, `l`/`1`, `S`/`5`, stray spaces in numbers).
 - **Safety net:** the arithmetic rail (ex + GST = inc, line sum = total) and the ABN checksum are the checks that catch a misread digit. An OCR-path row that fails any check is an exception, never a ledger row.
 - **Flags:** each row stores `text_source` (`native` | `ocr`) and the OCR engine and version, next to `extraction_method`. The owner sees `OCR` in the ledger and pay-run alongside the confidence band.
@@ -169,9 +169,9 @@ Goal: learn what a local typed-decision model adds over the keyword rules, witho
 
 ### OCR engine comparison (v1 decision)
 
-Choose the OCR engine on the image-only supplier's real documents, run locally.
+The owner compares engines locally on real CH2 documents.
 
-- **Corpus:** at least 10 image-only invoices from that supplier, spanning different totals, line counts and any credit notes or statements they send as images.
+- **Corpus:** at least 10 image-only invoices from CH2, spanning different totals, line counts and any credit notes or statements they send as images.
 - **Measure per engine:** key-field exact-match (invoice number, date, ABN, ex-GST, GST, total); digit-level misreads; how often the arithmetic rail rejects a misread; how often a wrong value passes the rail (this must be zero); run time per document; install size and setup effort on the owner's machine.
 - **Decision rule (set before running):** pick the engine with zero rail-passing wrong values on the corpus. If both pass, pick the one that is easier to install and run. If neither does, those documents go to exceptions for manual entry and the plan is revisited.
 - **Fallback to native text:** if the supplier can be asked to send the original PDF with a text layer, that removes the OCR path for them entirely. This is a `needs-user` request (NU-15), not a dependency.
@@ -189,7 +189,7 @@ A checked item means its implementation is merged on `main`; it does not certify
 - [x] **6. `payrun`** (`ee0cc71`, PR #9) - per-store workbook generation, immutable run ID and revisions, guarded Y/N + notes import, and prior-month import before rollover. Owner scheduling and the trigger remain Step 9; live month-end acceptance remains NU-13.
 - [x] **7. `evidence`** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
 - [x] **8a. `ocr-path`** (`1ac8e5f`, PR #12) - engine-agnostic `ocr(image) -> lines + scores` seam, image-only routing, `text_source`/engine columns, Medium cap + `unconfirmed`, opt-in OCR-tolerant anchors, and the owner-run comparison script `scripts/ocr_compare.py`. No engine is configured, so image-only files still go to exceptions.
-- [ ] **8b. `ocr-adapters`** (agent run) - Opt-in `OCRBackend` adapters for Tesseract (system Tesseract and Poppler binaries) and pdf-inspector's built-in OCR (offline models), with no new Python dependencies or OCR engine setup required in CI. Add one vendor pack with `ocr_fallback` anchors for the image-only supplier, a labels-manifest template and an owner runbook in `scripts/README.md`. No engine becomes the default. NU-14 redacted fixtures approved (done 2026-12-24); the pack still requires the owner to confirm the target supplier and identify approved layouts with a consistent printed supplier name and checksum-valid ABN. Use only owner-approved files listed with a reviewer and review date in `fixtures/redacted/manifest.json`, read-only.
+- [x] **8b. `ocr-adapters`** - Opt-in `OCRBackend` adapters for Tesseract (system Tesseract and Poppler binaries) and pdf-inspector (offline models), a labels template and an owner runbook in `scripts/README.md`. CI needs no OCR engine setup or new Python dependencies. The owner approved the NU-14 redacted pair on 2026-12-24 and confirmed CH2 (Clifford Hallam Healthcare Pty Ltd) as the only image-only supplier on 2026-12-25. The existing `clifford-hallam` pack now uses `ocr_fallback` for receipt-line totals and rejects damaged invoice suffixes. Invoice-number scoring uses the ledger's business key. No engine was selected or enabled for intake.
 - [ ] **8c. `ocr-decision`** (owner) - NU-17: run the §7 comparison and record the result. No agent run. tesseract 5.3.4
 - [ ] **8d. `ocr-enable`** (agent run) - pin the chosen engine as an optional extra, turn on the OCR path for watched-folder and mailbox intake behind configuration, and add install notes. If 8c found no safe engine, replace this step with "image-only stays manual entry". **Needs before run:** NU-17 (open).
 - [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.

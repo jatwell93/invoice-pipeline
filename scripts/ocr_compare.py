@@ -19,6 +19,7 @@ from pipeline.documents import ExtractionResult
 from pipeline.entities import valid_abn
 from pipeline.extract import process
 from pipeline.ocr import OCRBackend
+from pipeline.statements import normalize_reference
 from pipeline.vendors import load_packs
 
 _INVOICE_KINDS = {"invoice", "credit_note"}
@@ -184,11 +185,11 @@ class _FieldMetrics:
     reference_digits: int = 0
     digit_edits: int = 0
 
-    def record(self, expected: str | date | Decimal, actual: Any) -> None:
+    def record(self, expected: str | date | Decimal, actual: str | date | Decimal | None, *, matched: bool) -> None:
         self.expected_values += 1
-        if type(actual) is not type(expected):
+        self.exact_matches += matched
+        if actual is None:
             return
-        self.exact_matches += actual == expected
         reference, observed = _digits(expected), _digits(actual)
         if reference and observed:
             self.compared_values += 1
@@ -235,8 +236,18 @@ def _measure(
         counts["expected_invoice_or_credit"] += bool(label.fields)
         reached_rail = result is not None and result.kind in _INVOICE_KINDS and bool(result.verdicts)
         actual = result.fields if reached_rail else {}
+        fields_match = True
         for name, expected in label.fields.items():
-            fields[name].record(expected, actual.get(name))
+            value = actual.get(name)
+            if type(value) is not type(expected):
+                value = None
+            matched = value is not None and (
+                normalize_reference(value) == normalize_reference(expected)
+                if name == "invoice_number" else value == expected
+            )
+            fields[name].record(expected, value, matched=matched)
+            if not matched:
+                fields_match = False
 
         if result is None:
             counts["unsupported_or_unreadable"] += 1
@@ -251,9 +262,7 @@ def _measure(
             counts["rail_attempts"] += 1
             if result.accepted:
                 counts["rail_passing"] += 1
-                if result.kind != label.kind or any(
-                    actual.get(name) != expected for name, expected in label.fields.items()
-                ):
+                if result.kind != label.kind or not fields_match:
                     counts["rail_passing_wrong"] += 1
             else:
                 counts["rail_rejections"] += 1
