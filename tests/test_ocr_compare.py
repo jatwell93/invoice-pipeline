@@ -112,6 +112,29 @@ def test_compares_two_engines_through_production_rail(tmp_path, monkeypatch, cap
         assert token not in out
 
 
+@pytest.mark.parametrize(("number", "exact", "wrong", "edits"), [
+    pytest.param("48162Ri", 1, 0, 0, id="suffix-case"),
+    pytest.param("48163RI", 0, 1, 1, id="changed-digit"),
+    pytest.param("48162", 0, 1, 0, id="missing-suffix"),
+])
+def test_invoice_number_uses_ledger_identity(tmp_path, monkeypatch, capfd, number, exact, wrong, edits):
+    row = _entry(1)
+    row["fields"]["invoice_number"] = "48162RI"
+    args = _inputs(tmp_path, [row])
+    monkeypatch.setattr(ocr_compare, "load_packs", lambda: [synthetic.pack()])
+    invoice = synthetic.invoice_text().replace("INV-7", number)
+    args += _adapter(monkeypatch, "ocr_fake_number", {row["file"]: invoice})
+    assert ocr_compare.main(args) == 0
+    out, err = capfd.readouterr()
+    assert not err
+    [report] = json.loads(out)["engines"]
+    assert report["rail_passing"] == 1
+    assert report["rail_passing_wrong"] == wrong
+    metrics = report["key_fields"]["invoice_number"]
+    assert metrics["exact_matches"] == exact
+    assert metrics["digit_edits"] == edits
+
+
 @pytest.mark.parametrize("empty", [True, False])
 def test_no_rail_coverage_is_not_a_pass(tmp_path, monkeypatch, capfd, empty):
     rows = [] if empty else [_entry(1), {**_entry(2), "file": "unsupported-canary.ods"}]

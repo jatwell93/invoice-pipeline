@@ -91,16 +91,15 @@ python3 scripts/redact_diagnose.py FILE.pdf --try-redact
 ## Local OCR comparison
 
 This is the owner-run NU-17 engine decision from PLAN.md §7. It compares the
-two local OCR adapters on the image-only supplier's real PDFs. Documents that
+two local OCR adapters on real CH2 PDFs. Documents that
 already have a usable text layer are not eligible — they never reach the OCR
 path. The command uses the production vendor packs and validation rail and
 does not create, open, or update a ledger.
 
-Wait until the image-only supplier's vendor pack with `ocr_fallback` anchors
-is available before running the comparison. The pack requires owner confirmation
-of the supplier and its approved layouts (PLAN.md §8, Step 8b). Keep the labelled
-image-only PDFs and the labels manifest together in the private OCR corpus;
-only that directory is granted to the sandbox.
+The existing CH2 (Clifford Hallam Healthcare Pty Ltd) pack is ready for the
+comparison with `ocr_fallback` anchors for totals. This does not enable OCR
+for intake. Keep the labelled image-only PDFs and the labels manifest together
+in the private OCR corpus; only that directory is granted to the sandbox.
 
 Steps 1–6 run once in a plain terminal outside the sandbox: they install
 Tesseract and Poppler and download and verify the pdf-inspector offline OCR
@@ -162,7 +161,7 @@ pdf-inspector. `$HOME` is the owner's home directory.
    existing file, answer `n` to keep it. Then edit `labels.json` locally, reading the
    original invoices and never OCR output, so every row matches a real
    corpus file. The real corpus needs at least 10 image-only invoices from
-   the intended supplier, plus any credit notes or statements they send as
+   CH2, plus any credit notes or statements they send as
    images — the synthetic template's counts do not apply.
 
    ```bash
@@ -213,8 +212,12 @@ diagnostics.
   meaningful `rail_attempts` and `rail_passing`. All rejections, or a `null`
   `rail_passing_wrong_rate`, is not a win.
 - Exact match counts every labelled invoice/credit field; a missing
-  candidate or field is a miss. Digit edits count substitutions, insertions,
-  and deletions in normalized digit strings where both values have digits.
+  candidate or field is a miss. Both exact matches and `rail_passing_wrong`
+  compare invoice numbers as the ledger does: ignore case, spaces and
+  punctuation, but count a changed digit or missing suffix as wrong.
+  Dates, ABNs and amounts must match exactly.
+- Digit edits count substitutions, insertions and deletions in the original
+  values' digit strings where both values have digits.
   The report includes the number of values compared and the reference digit
   count, which is the digit-edit rate denominator; insertions can make this
   rate exceed one.

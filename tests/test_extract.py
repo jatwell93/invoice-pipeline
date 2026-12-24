@@ -542,6 +542,82 @@ def _fake_ocr(pages, *, weak_line=None, score=0.79, engine="fake", version="1.2"
     return OCRBackend(render, recognize), rendered
 
 
+_CH2_INVOICE = """Printed 19/03/2026 14:35
+Tax Invoice
+Clifford Hallam Healthcare Pty Ltd
+ABN: 38 001 655 554
+Buyer ABN: 46 138 739 580
+Invoice: 752608RI
+Date: 12/03/2026
+Date Due: 11/04/2026
+Synthetic item 20.00 2.00 22.00
+Days of receipt of order. 1,240.00  124.00 1,364.00
+Totals in AUD
+"""
+
+
+def _ch2_ocr(monkeypatch, ocr_pdf, text):
+    _inspect_pdf(monkeypatch, "scanned", None)
+    backend, _ = _fake_ocr([text.splitlines()])
+    return process(ocr_pdf, entities=ENTITIES, ocr_backend=backend)
+
+
+@pytest.mark.parametrize("number", ["752608RI", "752608 RI", "752608Ri", "752608"],
+                         ids=["attached", "spaced", "mixed-case", "bare"])
+def test_ch2_ocr_receipt_totals(monkeypatch, ocr_pdf, number):
+    result = _ch2_ocr(monkeypatch, ocr_pdf, _CH2_INVOICE.replace("752608RI", number))
+    assert result.accepted and all(v.ok for v in result.verdicts)
+    fields = result.fields
+    assert fields["pack_id"] == "clifford-hallam"
+    assert fields["invoice_number"] == number
+    assert fields["invoice_date"] == date(2026, 3, 12)
+    assert fields["due_date"] == date(2026, 4, 11)
+    assert (fields["ex_gst"], fields["gst"], fields["inc_gst"]) == (
+        Decimal("1240.00"), Decimal("124.00"), Decimal("1364.00"),
+    )
+    assert (fields["confidence_band"], fields["review_state"]) == ("Medium", "unconfirmed")
+
+
+def test_ch2_native_same_line_totals(monkeypatch, ocr_pdf):
+    text = _CH2_INVOICE.replace("  124.00", " 124.00").replace("\nTotals in AUD", " Totals in AUD")
+    _inspect_pdf(monkeypatch, "text", text)
+    result = process(ocr_pdf, entities=ENTITIES)
+    assert result.accepted and result.fields["invoice_number"] == "752608RI"
+    assert result.fields["inc_gst"] == Decimal("1364.00")
+
+
+def test_ch2_ocr_product_is_not_totals(monkeypatch, ocr_pdf):
+    text = _CH2_INVOICE.replace("Days of receipt of order. 1,240.00  124.00 1,364.00\n", "")
+    result = _ch2_ocr(monkeypatch, ocr_pdf, text)
+    assert not result.accepted and result.exception.code == "validation_failed"
+    for name in ("ex_gst", "gst", "inc_gst"):
+        assert result.fields[name] is None
+        assert f"required:{name}" in result.exception.evidence["codes"]
+
+
+@pytest.mark.parametrize(("old", "new", "code"), [
+    pytest.param("1,364.00", "1,394.00", "total", id="wrong-total"),
+    pytest.param("1,240.00", "#1,240.00", "required:ex_gst", id="stray-mark"),
+    pytest.param("Date: 12/03/2026", "", "required:invoice_date", id="missing-date"),
+])
+def test_ch2_ocr_validation(monkeypatch, ocr_pdf, old, new, code):
+    result = _ch2_ocr(monkeypatch, ocr_pdf, _CH2_INVOICE.replace(old, new))
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert code in result.exception.evidence["codes"]
+    assert result.fields["due_date"] == date(2026, 4, 11)
+    if code.startswith("required:"):
+        assert result.fields[code.split(":")[1]] is None
+
+
+@pytest.mark.parametrize("suffix", ["R1", "Rl", " R1", " Rl", "RIX"],
+                         ids=["one", "ell", "spaced-one", "spaced-ell", "trailing-letter"])
+def test_ch2_ocr_damaged_suffix(monkeypatch, ocr_pdf, suffix):
+    result = _ch2_ocr(monkeypatch, ocr_pdf, _CH2_INVOICE.replace("752608RI", "752608" + suffix))
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert result.fields["invoice_number"] is None
+    assert "required:invoice_number" in result.exception.evidence["codes"]
+
+
 def _unexpected_adapter(*args):
     pytest.fail("unexpected OCR adapter or fallback call")
 
