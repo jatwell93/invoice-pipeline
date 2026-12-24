@@ -96,12 +96,11 @@ already have a usable text layer are not eligible — they never reach the OCR
 path. The command uses the production vendor packs and validation rail and
 does not create, open, or update a ledger.
 
-Do not run this until the slice work has landed: the Tesseract adapter
-(`pipeline.ocr_tesseract`), the pdf-inspector adapter
-(`pipeline.ocr_pdf_inspector`), and the supplier vendor pack with `ocr_fallback`
-anchors must all be present, and the private OCR corpus must hold the labelled
-image-only PDFs. Only that corpus directory is granted to the sandbox, so the
-labels manifest must live inside it beside the PDFs.
+Wait until the image-only supplier's vendor pack with `ocr_fallback` anchors
+is available before running the comparison. The pack requires owner confirmation
+of the supplier and its approved layouts (PLAN.md §8, Step 8b). Keep the labelled
+image-only PDFs and the labels manifest together in the private OCR corpus;
+only that directory is granted to the sandbox.
 
 Steps 1–6 run once in a plain terminal outside the sandbox: they install
 Tesseract and Poppler and download and verify the pdf-inspector offline OCR
