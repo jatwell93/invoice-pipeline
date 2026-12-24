@@ -1,0 +1,133 @@
+{
+  "entities": [
+    {
+      "id": "example-store",
+      "name": "Example Store",
+      "abn": "46138739580"
+    }
+  ],
+  "documents": [
+    {
+      "id": "doc-1",
+      "file": "example-invoice-1.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-1",
+        "invoice_date": "2026-01-01",
+        "supplier_abn": "69166626428",
+        "ex_gst": 1000,
+        "gst": 100,
+        "inc_gst": 1100
+      }
+    },
+    {
+      "id": "doc-2",
+      "file": "example-invoice-2.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-2",
+        "invoice_date": "2026-01-02",
+        "supplier_abn": "69166626428",
+        "ex_gst": 2000,
+        "gst": 200,
+        "inc_gst": 2200
+      }
+    },
+    {
+      "id": "doc-3",
+      "file": "example-invoice-3.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-3",
+        "invoice_date": "2026-01-03",
+        "supplier_abn": "69166626428",
+        "ex_gst": 3000,
+        "gst": 300,
+        "inc_gst": 3300
+      }
+    },
+    {
+      "id": "doc-4",
+      "file": "example-invoice-4.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-4",
+        "invoice_date": "2026-01-04",
+        "supplier_abn": "69166626428",
+        "ex_gst": 4000,
+        "gst": 400,
+        "inc_gst": 4400
+      }
+    },
+    {
+      "id": "doc-5",
+      "file": "example-invoice-5.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-5",
+        "invoice_date": "2026-01-05",
+        "supplier_abn": "69166626428",
+        "ex_gst": 5000,
+        "gst": 500,
+        "inc_gst": 5500
+      }
+    },
+    {
+      "id": "doc-6",
+      "file": "example-invoice-6.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-6",
+        "invoice_date": "2026-01-06",
+        "supplier_abn": "69166626428",
+        "ex_gst": 6000,
+        "gst": 600,
+        "inc_gst": 6600
+      }
+    },
+    {
+      "id": "doc-7",
+      "file": "example-invoice-7.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-7",
+        "invoice_date": "2026-01-07",
+        "supplier_abn": "69166626428",
+        "ex_gst": 7000,
+        "gst": 700,
+        "inc_gst": 7700
+      }
+    },
+    {
+      "id": "doc-8",
+      "file": "example-invoice-8.pdf",
+      "kind": "invoice",
+      "fields": {
+        "invoice_number": "EXAMPLE-8",
+        "invoice_date": "2026-01-08",
+        "supplier_abn": "69166626428",
+        "ex_gst": 8000,
+        "gst": 800,
+        "inc_gst": 8800
+      }
+    },
+    {
+      "id": "doc-9",
+      "file": "example-credit.pdf",
+      "kind": "credit_note",
+      "fields": {
+        "invoice_number": "EXAMPLE-CREDIT-1",
+        "invoice_date": "2026-01-09",
+        "supplier_abn": "69166626428",
+        "ex_gst": -1500,
+        "gst": -150,
+        "inc_gst": -1650
+      }
+    },
+    {
+      "id": "doc-10",
+      "file": "example-statement.pdf",
+      "kind": "non_invoice"
+    }
+  ]
+}
