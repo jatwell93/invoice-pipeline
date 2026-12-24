@@ -90,72 +90,144 @@ python3 scripts/redact_diagnose.py FILE.pdf --try-redact
 
 ## Local OCR comparison
 
-Only the owner runs this comparison on real documents (NU-14). Run it locally
-with trusted offline adapters; use only synthetic data for development.
-The command uses the production vendor packs and validation rail. It does not
-create, open, or update a ledger.
+This is the owner-run NU-17 engine decision from PLAN.md §7. It compares the
+two local OCR adapters on the image-only supplier's real PDFs. Documents that
+already have a usable text layer are not eligible — they never reach the OCR
+path. The command uses the production vendor packs and validation rail and
+does not create, open, or update a ledger.
 
-```sh
-python -m scripts.ocr_compare --folder FOLDER --labels MANIFEST.json \
-  --adapter adapter_a:backend --adapter adapter_b:backend
-```
+Wait until the image-only supplier's vendor pack with `ocr_fallback` anchors
+is available before running the comparison. The pack requires owner confirmation
+of the supplier and its approved layouts (PLAN.md §8, Step 8b). Keep the labelled
+image-only PDFs and the labels manifest together in the private OCR corpus;
+only that directory is granted to the sandbox.
 
-Run from the repository root in the project environment. Each adapter argument
-names an importable local module and an attribute holding a `pipeline.ocr.OCRBackend`.
-Its renderer accepts a PDF path and zero-based page index. Its `ocr(image)` returns
-an `OCRResult` with engine and version tokens and a tuple of scored `OCRLine`s in
-reading order. Adapters must run synchronously and locally and must not log,
-upload, or write document data. No adapter is selected or installed by this command.
+Steps 1–6 run once in a plain terminal outside the sandbox: they install
+Tesseract and Poppler and download and verify the pdf-inspector offline OCR
+model files (about 31 MB in total) into the owner runtime directory. Steps
+7–8 run from the repository root; step 7 is a plain file copy, and step 8 is
+launched from the owner's plain prompt through `agent-run`, the sandboxed
+runner. Never invoke the comparison outside the sandbox. Use the Python path
+shown in step 8: plain `python3` is the Homebrew build and lacks
+pdf-inspector. `$HOME` is the owner's home directory.
 
-The labels manifest lists the buyer entities and the documents to compare. Use
-unique opaque IDs of the form `doc-1`; do not encode supplier or invoice identifiers
-in them. File names are relative to the supplied folder and must be simple
-basenames. Only listed files are attempted, in manifest order. An example with
-invented values:
+1. Install Tesseract OCR and Poppler utilities. Expected: the packages
+   install or are already current.
 
-```json
-{
-  "entities": [{"id": "example", "name": "Example Buyer", "abn": "46138739580"}],
-  "documents": [
-    {
-      "id": "doc-1",
-      "file": "example-invoice.pdf",
-      "kind": "invoice",
-      "fields": {
-        "invoice_number": "EXAMPLE-1",
-        "invoice_date": "2026-01-10",
-        "supplier_abn": "69166626428",
-        "ex_gst": 10000,
-        "gst": 1000,
-        "inc_gst": 11000
-      }
-    },
-    {"id": "doc-2", "file": "example-statement.pdf", "kind": "non_invoice"}
-  ]
-}
-```
+   ```bash
+   sudo apt install tesseract-ocr poppler-utils
+   ```
 
-Use `credit_note` for credits and `non_invoice` without fields for statements
-or other decoys. Money labels are signed integer cents: the total must be
-positive for invoices and negative for credits. Dates are `YYYY-MM-DD`, and
-ABNs are 11-digit strings.
+2. Create the OCR runtime model directory. Expected: the command returns
+   the prompt without error.
 
-- Output is JSON with positional IDs (`engine-1` is the first adapter), document
-  IDs, counts, rates, and per-document wall-clock time in milliseconds. It does
-  not include paths, file names, text, label values, or adapter diagnostics.
-- Exact match counts every labelled invoice/credit field; a missing candidate or
-  field is a miss. Digit edits count substitutions, insertions, and deletions in
-  normalized digit strings where both values have digits. The report includes
-  the number of values compared and the reference digit count, which is the
-  digit-edit rate denominator. Insertions can make this rate exceed one.
-- Rail rejection rates use invoice/credit rail attempts; the wrong-value rate
-  uses rail-passing documents. A mismatched kind or key field counts as wrong.
-  Pre-rail failures, unsupported/native or
-  unreadable inputs, adapter failures, and recognized non-invoice results are
-  visible separately. A zero denominator produces `null`. Successful command
-  execution, zero coverage, or all rejections do not show that an engine passed.
-- Apply the plan's decision rule only on the intended corpus with meaningful
-  coverage. If both engines have zero rail-passing wrong values, record their
-  installed size and setup effort on the owner's machine manually and choose the
-  easier one to install and run. If neither passes, keep the documents in
-  exceptions for manual entry and revisit the plan.
+   ```bash
+   mkdir -p "$HOME/.local/share/ocr-runtime/models"
+   ```
+
+3. Download the pdf-inspector OCR detection model. Expected: the file is
+   saved without errors.
+
+   ```bash
+   curl --fail --location --output "$HOME/.local/share/ocr-runtime/models/pp-ocrv6_small_det.onnx" https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/pp-ocrv6_small_det.onnx
+   ```
+
+4. Download the recognition model. Expected: the file is saved without
+   errors.
+
+   ```bash
+   curl --fail --location --output "$HOME/.local/share/ocr-runtime/models/pp-ocrv6_small_rec.onnx" https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/pp-ocrv6_small_rec.onnx
+   ```
+
+5. Download the recognition dictionary. Expected: the file is saved
+   without errors.
+
+   ```bash
+   curl --fail --location --output "$HOME/.local/share/ocr-runtime/models/ppocrv6_dict.txt" https://github.com/GreatV/oar-ocr/releases/download/v0.7.0/ppocrv6_dict.txt
+   ```
+
+6. Verify the three downloads against their published SHA-256 sums.
+   Expected: exactly three `OK` lines — do not proceed on any mismatch.
+
+   ```bash
+   sha256sum -c <<EOF
+   d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e  $HOME/.local/share/ocr-runtime/models/pp-ocrv6_small_det.onnx
+   5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634  $HOME/.local/share/ocr-runtime/models/pp-ocrv6_small_rec.onnx
+   b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d  $HOME/.local/share/ocr-runtime/models/ppocrv6_dict.txt
+   EOF
+   ```
+
+7. Copy the labels template into the private OCR corpus. Expected: the
+   template is copied to `labels.json`. If prompted to overwrite an
+   existing file, answer `n` to keep it. Then edit `labels.json` locally, reading the
+   original invoices and never OCR output, so every row matches a real
+   corpus file. The real corpus needs at least 10 image-only invoices from
+   the intended supplier, plus any credit notes or statements they send as
+   images — the synthetic template's counts do not apply.
+
+   ```bash
+   cp -i fixtures/synthetic/ocr_labels.example.json "$HOME/invoice-private/ocr-corpus/labels.json"
+   ```
+
+8. Run the comparison in the sandbox. Expected: a successful sandboxed run
+   prints one JSON report on stdout. `PDFIUM_LIB_PATH` and `ORT_DYLIB_PATH`
+   point at the owner's existing PDFium and ONNX Runtime installs — adjust
+   them if the runtime lives elsewhere.
+
+   ```bash
+   AGENT_NONO_ARGS="--read $HOME/invoice-private/ocr-corpus" agent-run env \
+     PDFIUM_LIB_PATH="$HOME/.local/share/ocr-runtime/pdfium/lib/libpdfium.so" \
+     ORT_DYLIB_PATH="$HOME/.local/share/ocr-runtime/onnxruntime/libonnxruntime.so.1.27.0" \
+     INVOICE_OCR_MODEL_DIR="$HOME/.local/share/ocr-runtime/models" \
+     "$HOME/.local/share/agent-venv/bin/python3" -m scripts.ocr_compare \
+     --folder "$HOME/invoice-private/ocr-corpus" \
+     --labels "$HOME/invoice-private/ocr-corpus/labels.json" \
+     --adapter pipeline.ocr_tesseract:backend \
+     --adapter pipeline.ocr_pdf_inspector:backend
+   ```
+
+The labels manifest lists the buyer entities and the documents to compare.
+`fixtures/synthetic/ocr_labels.example.json` is a committed template with
+invented values — safe to read. Use unique opaque IDs of the form `doc-1`;
+do not encode supplier or invoice identifiers in them. File names are
+relative to the corpus folder and must be simple basenames; only listed
+files are attempted, in manifest order. `invoice` and `credit_note` rows
+carry `fields`; `non_invoice` rows for statements or other decoys omit
+`fields`. Money labels are signed integer cents — positive for invoices,
+negative for credits — dates are `YYYY-MM-DD`, and ABNs are 11-digit
+strings.
+
+The report is JSON with positional engine IDs — `engine-1` is the first
+`--adapter` (Tesseract), `engine-2` the second (pdf-inspector) — document
+IDs, counts, rates, and per-document wall-clock time in milliseconds. It
+does not include paths, file names, text, label values, or adapter
+diagnostics.
+
+- pdf-inspector reports one page score and repeats it onto every line, so a
+  weak line can hide inside a strong page score; it has no per-line scores.
+  Tesseract reports per-line scores.
+- Nonzero `adapter_errors` or `unsupported_or_unreadable` means a setup or
+  input problem — fix it and rerun; it is not an engine result.
+- Check the run covers the intended corpus: `documents_attempted` and
+  `expected_invoice_or_credit` should match the labelled set, with
+  meaningful `rail_attempts` and `rail_passing`. All rejections, or a `null`
+  `rail_passing_wrong_rate`, is not a win.
+- Exact match counts every labelled invoice/credit field; a missing
+  candidate or field is a miss. Digit edits count substitutions, insertions,
+  and deletions in normalized digit strings where both values have digits.
+  The report includes the number of values compared and the reference digit
+  count, which is the digit-edit rate denominator; insertions can make this
+  rate exceed one.
+- Rail rejection rates use invoice/credit rail attempts; the wrong-value
+  rate uses rail-passing documents, and a mismatched kind or key field
+  counts as wrong. Pre-rail failures, unsupported or unreadable inputs,
+  adapter failures, and recognized non-invoice results are visible
+  separately; a zero denominator produces `null`.
+
+Apply the §7 decision rule only on this corpus with meaningful coverage: the
+chosen engine needs zero `rail_passing_wrong`. If both engines pass, pick the
+easier install and run, considering the size and setup effort observed
+manually on the owner's machine. If neither passes, keep the documents in
+exceptions for manual entry and revisit the plan. Record only the safe JSON
+summary — counts, rates, and timings, no paths or content — in the PLAN.md
+§7 "Result" line for NU-17.

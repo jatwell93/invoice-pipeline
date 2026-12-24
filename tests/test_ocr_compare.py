@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +48,17 @@ def _adapter(monkeypatch, name, texts):
 
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(backend=OCRBackend(lambda path, _: path.name, recognize)))
     return ["--adapter", f"{name}:backend"]
+
+
+def test_example_labels_match_reader_contract():
+    path = Path(__file__).resolve().parents[1] / "fixtures" / "synthetic" / "ocr_labels.example.json"
+    _, labels = ocr_compare._labels(path)
+    assert len(labels) == 10
+    assert {label.kind for label in labels} == {"invoice", "credit_note", "non_invoice"}
+    documents = json.loads(path.read_text(encoding="utf-8"))["documents"]
+    for document in documents:
+        if document["kind"] != "non_invoice":
+            assert all(type(document["fields"][key]) is int for key in ("ex_gst", "gst", "inc_gst"))
 
 
 def test_compares_two_engines_through_production_rail(tmp_path, monkeypatch, capfd):
