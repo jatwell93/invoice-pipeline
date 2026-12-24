@@ -8,6 +8,7 @@ from .ocr import OCRBackend, OCRLine, OCRResult
 
 _TSV_HEADER = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
 _LEVELS = {"1", "2", "3", "4", "5"}
+_RENDER_DPI = 300
 
 
 def _run(args: list[str], *, data: bytes = b"") -> bytes:
@@ -28,7 +29,9 @@ def _render_page(path: Path, index: int) -> bytes:
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise ValueError("invalid OCR page index")
     page = str(index + 1)
-    png = _run(["pdftoppm", "-f", page, "-l", page, "-png", str(path.absolute())])
+    png = _run(
+        ["pdftoppm", "-f", page, "-l", page, "-r", str(_RENDER_DPI), "-png", str(path.absolute())]
+    )
     if not png:
         raise ValueError("empty OCR page render")
     return png

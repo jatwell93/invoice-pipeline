@@ -100,10 +100,10 @@ def test_read_ocr_two_pages_sorts_lines_and_words(adapter, monkeypatch):
 
     expected_path = str(DOCUMENT.absolute())
     assert [call[0] for call in calls] == [
-        ["pdftoppm", "-f", "1", "-l", "1", "-png", expected_path],
+        ["pdftoppm", "-f", "1", "-l", "1", "-r", "300", "-png", expected_path],
         ["tesseract", "--version"],
         ["tesseract", "stdin", "stdout", "tsv"],
-        ["pdftoppm", "-f", "2", "-l", "2", "-png", expected_path],
+        ["pdftoppm", "-f", "2", "-l", "2", "-r", "300", "-png", expected_path],
         ["tesseract", "--version"],
         ["tesseract", "stdin", "stdout", "tsv"],
     ]
@@ -136,7 +136,20 @@ def test_render_page_uses_one_based_page_number(adapter, monkeypatch):
     result = adapter.backend.render_page(DOCUMENT, 3)
 
     assert result == b"\x89PNG-page-four"
-    assert calls[0][0] == ["pdftoppm", "-f", "4", "-l", "4", "-png", str(DOCUMENT.absolute())]
+    assert calls[0][0] == [
+        "pdftoppm", "-f", "4", "-l", "4", "-r", "300", "-png", str(DOCUMENT.absolute()),
+    ]
+
+
+def test_render_page_passes_300_dpi(adapter, monkeypatch):
+    calls = _install(monkeypatch, lambda args, kwargs: b"\x89PNG-page-one")
+
+    result = adapter.backend.render_page(DOCUMENT, 0)
+
+    assert result == b"\x89PNG-page-one"
+    assert calls[0][0] == [
+        "pdftoppm", "-f", "1", "-l", "1", "-r", "300", "-png", str(DOCUMENT.absolute()),
+    ]
 
 
 @pytest.mark.parametrize("index", [True, False, -1, 0.0, "0"])
@@ -163,7 +176,7 @@ def test_empty_render_is_render_failure_without_engine(adapter, monkeypatch, tmp
         read_ocr(document, 1, adapter.backend)
     assert str(excinfo.value) == "ocr_render_failed"
     assert [call[0] for call in calls] == [
-        ["pdftoppm", "-f", "1", "-l", "1", "-png", str(document.absolute())]
+        ["pdftoppm", "-f", "1", "-l", "1", "-r", "300", "-png", str(document.absolute())]
     ]
 
 
