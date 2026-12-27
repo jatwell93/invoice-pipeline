@@ -26,6 +26,16 @@ _OCR_CURRENCY_PREFIX = re.compile(r"[Aa]?\$[ \t\u00a0]*")
 _OCR_PERCENT = re.compile(r"[0-9]+(?:\.[0-9]+)?%")
 
 
+def _validate_group(pattern: re.Pattern[str], group: Any, error: ValueError) -> None:
+    if isinstance(group, bool):
+        raise error
+    if isinstance(group, int):
+        if not 1 <= group <= pattern.groups:
+            raise error
+    elif not isinstance(group, str) or group not in pattern.groupindex:
+        raise error
+
+
 def _validate_ocr_fallback(field_name: str, fallback: Any) -> None:
     error = ValueError(f"vendor_pack_invalid_ocr_fallback:{field_name}")
     if not isinstance(fallback, dict) or not fallback.keys() <= _FALLBACK_KEYS:
@@ -41,14 +51,17 @@ def _validate_ocr_fallback(field_name: str, fallback: Any) -> None:
         pattern = re.compile(value_regex, re.IGNORECASE)
     except re.error as exc:
         raise error from exc
-    group = fallback.get("group", 1)
-    if isinstance(group, bool):
+    _validate_group(pattern, fallback.get("group", 1), error)
+
+
+def _validate_capture(regex: Any, group: Any, error: ValueError) -> None:
+    if not isinstance(regex, str) or not regex.strip():
         raise error
-    if isinstance(group, int):
-        if not 1 <= group <= pattern.groups:
-            raise error
-    elif not isinstance(group, str) or group not in pattern.groupindex:
-        raise error
+    try:
+        pattern = re.compile(regex, re.DOTALL | re.IGNORECASE)
+    except re.error as exc:
+        raise error from exc
+    _validate_group(pattern, group, error)
 
 
 def validate_pack(pack: dict[str, Any]) -> dict[str, Any]:
@@ -72,11 +85,24 @@ def validate_pack(pack: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"vendor_pack_invalid_regex:{field_name}")
         regex = spec if isinstance(spec, str) else spec["regex"]
         try:
-            re.compile(regex)
+            pattern = re.compile(regex)
         except re.error as exc:
             raise ValueError(f"vendor_pack_invalid_regex:{field_name}") from exc
+        if isinstance(spec, dict) and "native_regex" in spec:
+            error = ValueError(f"vendor_pack_invalid_native_regex:{field_name}")
+            if not spec.keys() <= {"regex", "native_regex", "group", "ocr_fallback"}:
+                raise error
+            group = spec.get("group", 1)
+            _validate_group(pattern, group, error)
+            _validate_capture(spec["native_regex"], group, error)
         if isinstance(spec, dict) and "ocr_fallback" in spec:
             _validate_ocr_fallback(field_name, spec["ocr_fallback"])
+    if "blank_gst" in pack:
+        blank = pack["blank_gst"]
+        error = ValueError("vendor_pack_invalid_blank_gst")
+        if not isinstance(blank, dict) or blank.keys() != {"regex", "group"}:
+            raise error
+        _validate_capture(blank["regex"], blank["group"], error)
     payment_terms(pack)
     return pack
 
@@ -250,7 +276,8 @@ def _ocr_fallback_capture(text: str, fallback: dict[str, Any]) -> _FieldMatch | 
 
 def _match_field(text: str, spec: str | dict[str, Any], *, ocr: bool = False) -> _FieldMatch | None:
     descriptor = {"regex": spec} if isinstance(spec, str) else spec
-    match = re.search(descriptor["regex"], text, re.DOTALL | re.IGNORECASE)
+    regex = descriptor["regex"] if ocr else descriptor.get("native_regex", descriptor["regex"])
+    match = re.search(regex, text, re.DOTALL | re.IGNORECASE)
     if match is not None:
         capture = _group_capture(match, descriptor.get("group", 1))
         if capture is not None:

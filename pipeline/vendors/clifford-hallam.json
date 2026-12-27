@@ -5,13 +5,23 @@
   "match_names": [
     "CLIFFORD HALLAM"
   ],
-  "notes": "Create!form/Ghostscript layout; totals appear as a money triple before 'Totals in AUD'. Page-2 header has an empty 'Date Due:' so first-match wins.",
+  "notes": "Create!form/Ghostscript layout. Native totals follow 'receipt of order.' or, without that anchor, precede 'Totals in AUD' on a separate line. Only a zero rebate followed by a single amount indicates blank GST. First due date wins; later pages may repeat an empty header.",
   "fields": {
-    "invoice_number": "Invoice:\\s*(\\d+(?:\\s*RI|(?![^\\S\\r\\n]+R)))(?=[\\s|*]|$)",
-    "invoice_date": "Date:\\s*(\\d{2}/\\d{2}/\\d{4})",
-    "due_date": "Date Due:\\s*(\\d{2}/\\d{2}/\\d{4})",
+    "invoice_number": {
+      "regex": "Invoice:\\s*(\\d+(?:\\s*RI|(?![^\\S\\r\\n]+R)))(?=[\\s|*]|$)",
+      "native_regex": "\\bInvoice:[\\s|]*(\\d+(?:\\s*RI|(?![^\\S\\r\\n]+R)))(?=[\\s|*]|$)"
+    },
+    "invoice_date": {
+      "regex": "Date:\\s*(\\d{2}/\\d{2}/\\d{4})",
+      "native_regex": "\\bDate:[\\s|]*(\\d{2}/\\d{2}/\\d{4})(?=[\\s|*]|$)"
+    },
+    "due_date": {
+      "regex": "Date Due:\\s*(\\d{2}/\\d{2}/\\d{4})",
+      "native_regex": "\\bDate Due:(?:\\s*Customer A/C\\s*:)?[\\s|]*(\\d{2}/\\d{2}/\\d{4})(?=[\\s|*]|$)"
+    },
     "ex_gst": {
       "regex": "([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2})[^\\n]*Totals in AUD",
+      "native_regex": "(?m)(?:\\breceipt of order\\.[ \\t|]*(?:0?\\.00[ \\t|]+)?|\\A(?!.*\\breceipt of order\\.).*?^(?=[^\\r\\n]*Totals in AUD)[ \\t|]*)(?!0\\.00)((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]+|(?=\\.))((?:\\d{1,3}(?:,\\d{3})+|\\d+)?\\.\\d{2})[ \\t|]+((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]*Totals in AUD)?[ \\t|]*\\r?$",
       "group": 1,
       "ocr_fallback": {
         "anchor": "receipt of order.",
@@ -21,6 +31,7 @@
     },
     "gst": {
       "regex": "([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2})[^\\n]*Totals in AUD",
+      "native_regex": "(?m)(?:\\breceipt of order\\.[ \\t|]*(?:0?\\.00[ \\t|]+)?|\\A(?!.*\\breceipt of order\\.).*?^(?=[^\\r\\n]*Totals in AUD)[ \\t|]*)(?!0\\.00)((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]+|(?=\\.))((?:\\d{1,3}(?:,\\d{3})+|\\d+)?\\.\\d{2})[ \\t|]+((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]*Totals in AUD)?[ \\t|]*\\r?$",
       "group": 2,
       "ocr_fallback": {
         "anchor": "receipt of order.",
@@ -30,6 +41,7 @@
     },
     "inc_gst": {
       "regex": "([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2}) ([\\d,]+\\.\\d{2})[^\\n]*Totals in AUD",
+      "native_regex": "(?m)(?:\\breceipt of order\\.[ \\t|]*(?:0?\\.00[ \\t|]+)?|\\A(?!.*\\breceipt of order\\.).*?^(?=[^\\r\\n]*Totals in AUD)[ \\t|]*)(?!0\\.00)((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]+|(?=\\.))((?:\\d{1,3}(?:,\\d{3})+|\\d+)?\\.\\d{2})[ \\t|]+((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]*Totals in AUD)?[ \\t|]*\\r?$",
       "group": 3,
       "ocr_fallback": {
         "anchor": "receipt of order.",
@@ -37,6 +49,10 @@
         "group": 3
       }
     }
+  },
+  "blank_gst": {
+    "regex": "(?m)\\breceipt of order\\.[ \\t|]*0?\\.00[ \\t|]+((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})(?:[ \\t|]*Totals in AUD)?[ \\t|]*\\r?$(?!\\n[ \\t|\\r\\n]*[\\d,]*\\.\\d{2})",
+    "group": 1
   },
   "schema_version": 1
 }

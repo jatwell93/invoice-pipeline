@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pdf_inspector
 import pytest
+import synthetic
 from synthetic import ENTITIES, image_only_pdf, strip_invoice_pdf
 
 from pipeline.classify import classify
@@ -290,6 +291,48 @@ def test_ocr_fallback_valid_descriptors():
     assert validate_pack(second) == second
     pair = "Code O15.: AB-12"
     assert extract_field_captures(pair, second, ocr=True)["invoice_number"].value == "12"
+
+
+_CAPTURE_SPECS = [
+    ("regex-int", 42, 1, None),
+    ("regex-empty", "", 1, None),
+    ("regex-space", "   ", 1, None),
+    ("regex-unclosed", "(", 1, None),
+    ("regex-no-group", r"\d+", 1, None),
+    ("unknown-key", r"(\d+)", 1, "extra"),
+    ("group-false", r"(\d+)", False, None),
+    ("group-true", r"(\d+)", True, None),
+    ("group-zero", r"(\d+)", 0, None),
+    ("group-negative", r"(\d+)", -1, None),
+    ("group-over", r"(\d+)", 2, None),
+    ("group-name", r"(\d+)", "missing", None),
+]
+
+
+@pytest.mark.parametrize("kind", ["blank_gst", "native_regex"])
+@pytest.mark.parametrize(("label", "regex", "group", "extra"), _CAPTURE_SPECS,
+                         ids=[case[0] for case in _CAPTURE_SPECS])
+def test_invalid_capture_descriptor(kind, label, regex, group, extra):
+    vendor = pack()
+    if kind == "blank_gst":
+        spec = {"regex": regex, "group": group}
+        vendor["blank_gst"] = spec
+    else:
+        spec = {"regex": r"(\d+)(\d+)", "native_regex": regex, "group": group}
+        vendor["fields"]["gst"] = spec
+    if extra is not None:
+        spec[extra] = True
+    with pytest.raises(ValueError, match="vendor_pack_invalid"):
+        validate_pack(vendor)
+
+
+@pytest.mark.parametrize("spec", [None, "x", {}, {"regex": r"(\d+)"}],
+                         ids=["none", "string", "empty", "missing-group"])
+def test_invalid_blank_gst_shape(spec):
+    vendor = pack()
+    vendor["blank_gst"] = spec
+    with pytest.raises(ValueError, match="vendor_pack_invalid"):
+        validate_pack(vendor)
 
 
 def test_ocr_fallback_preserves_spans():
@@ -635,6 +678,119 @@ def test_ch2_ocr_damaged_suffix(monkeypatch, ocr_pdf, suffix):
     assert not result.accepted and result.exception.code == "validation_failed"
     assert result.fields["invoice_number"] is None
     assert "required:invoice_number" in result.exception.evidence["codes"]
+
+
+_CH2_CELLS = """Tax Invoice
+Clifford Hallam Healthcare Pty Ltd
+ABN: 38 001 655 554
+Buyer ABN: 46 138 739 580
+|Invoice:|12345678 RI|
+|Date:|13/11/2026|
+|Date Due:|25/12/2026|
+"""
+
+
+def _ch2_native(monkeypatch, path, totals, *, header=_CH2_CELLS, packs=None):
+    _inspect_pdf(monkeypatch, "text", header + totals)
+    return process(path, entities=ENTITIES, packs=packs)
+
+
+def _amounts(result):
+    return tuple(result.fields[key] for key in ("ex_gst", "gst", "inc_gst"))
+
+
+def test_ch2_native_strip_cells(monkeypatch, tmp_path):
+    text = _CH2_CELLS.replace("Date Due:|25/12/2026", "Date Due: Customer A/C :|25/12/2026 777")
+    monkeypatch.setattr(synthetic, "_CH2_LINES", (*text.splitlines(), "Days of receipt of order..00 4.50.45 4.95"))
+    path = tmp_path / "cells.pdf"
+    path.write_bytes(strip_invoice_pdf())
+    assert pdf_inspector.process_pdf(str(path)).pdf_type == "image_based"
+    result = process(path, entities=ENTITIES)
+    assert result.accepted and result.provenance["pdf_type_overridden"] is True
+    assert result.fields["invoice_number"] == "12345678 RI"
+    assert result.fields["invoice_date"] == date(2026, 11, 13)
+    assert result.fields["due_date"] == date(2026, 12, 25)
+    assert _amounts(result) == (Decimal("4.50"), Decimal("0.45"), Decimal("4.95"))
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("receipt of order. 100.00 10.00 110.00", ("100.00", "10.00", "110.00")),
+    ("receipt of order..00 100.00 10.00 110.00 Totals in AUD", ("100.00", "10.00", "110.00")),
+    ("receipt of order.|0.00|1,200.00|120.00|1,320.00|Totals in AUD|", ("1200.00", "120.00", "1320.00")),
+    ("receipt of order..00 4.50 .45 4.95", ("4.50", "0.45", "4.95")),
+    ("receipt of order..00 4.50.45 4.95", ("4.50", "0.45", "4.95")),
+    ("100.00 10.00 110.00 Totals in AUD", ("100.00", "10.00", "110.00")),
+], ids=["bare", "zero", "pipes", "fraction", "joined", "legacy"])
+def test_ch2_native_totals(monkeypatch, ocr_pdf, line, expected):
+    result = _ch2_native(monkeypatch, ocr_pdf, line)
+    assert result.accepted and result.fields["invoice_number"] == "12345678 RI"
+    assert result.fields["invoice_date"] == date(2026, 11, 13)
+    assert result.fields["due_date"] == date(2026, 12, 25)
+    assert _amounts(result) == tuple(map(Decimal, expected))
+    assert "gst_blank" not in result.provenance
+
+
+@pytest.mark.parametrize(("old", "new", "field"), [
+    ("|Date:|13/11/2026|", "", "invoice_date"),
+    (" RI|", " R1|", "invoice_number"),
+    (" RI|", "RIX|", "invoice_number"),
+], ids=["missing-date", "damaged", "suffix"])
+def test_ch2_native_missing_field(monkeypatch, ocr_pdf, old, new, field):
+    result = _ch2_native(monkeypatch, ocr_pdf, "receipt of order. 100.00 10.00 110.00",
+                         header=_CH2_CELLS.replace(old, new))
+    assert not result.accepted and result.fields[field] is None
+    assert f"required:{field}" in result.exception.evidence["codes"]
+    assert result.fields["due_date"] == date(2026, 12, 25)
+
+
+@pytest.mark.parametrize("suffix", ["", " Totals in AUD"], ids=["bare", "labelled"])
+@pytest.mark.parametrize("line", [
+    "receipt of order. 2.00 100.00 10.00 110.00",
+    "receipt of order..00 2.00 100.00 10.00 110.00",
+    "receipt of order. 100.00 10.00 110.00 4.00",
+    "receipt of order..00 100.00 10.00",
+    "receipt of order. 0.00 100.00 10.00",
+    "receipt of order. 100.00\n10.00 110.00",
+    "receipt of order..00 100.00\n10.00 110.00",
+    "receipt of order.\n100.00 10.00 110.00",
+    "Synthetic product 100.00 10.00 110.00",
+    "2.00 100.00 10.00 110.00",
+    "100.00 10.00 110.00 4.00",
+    "receipt of order..00 100.00\n\n|10.00|110.00|",
+], ids=["rebate", "extra-first", "extra-last", "short", "short-zero", "split", "split-blank",
+        "split-anchor", "product", "legacy-first", "legacy-last", "paragraph-split"])
+def test_ch2_native_invalid_totals(monkeypatch, ocr_pdf, line, suffix):
+    result = _ch2_native(monkeypatch, ocr_pdf, line + suffix)
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert _amounts(result) == (None, None, None)
+    assert "gst_blank" not in result.provenance
+
+
+@pytest.mark.parametrize("line", ["receipt of order..00 100.00", "receipt of order.|0.00|100.00|Totals in AUD|"],
+                         ids=["bare", "pipes"])
+def test_ch2_native_blank_gst(monkeypatch, ocr_pdf, line):
+    result = _ch2_native(monkeypatch, ocr_pdf, line)
+    assert _amounts(result) == (Decimal("100.00"), Decimal("0.00"), Decimal("100.00"))
+    assert result.provenance["gst_blank"] is True
+
+
+@pytest.mark.parametrize("mode", ["ocr", "partial", "unset"])
+def test_ch2_blank_gst_requires_native_evidence(monkeypatch, ocr_pdf, mode):
+    line = "receipt of order..00 100.00"
+    if mode == "ocr":
+        result = _ch2_ocr(monkeypatch, ocr_pdf, _CH2_CELLS + line)
+        assert result.fields["invoice_number"] is None  # Native cell rules must not run under OCR.
+    else:
+        vendor = next(p for p in load_packs() if p["id"] == "clifford-hallam")
+        if mode == "unset":
+            vendor.pop("blank_gst", None)
+        else:
+            vendor["fields"]["ex_gst"] = r"Partial: (\d+\.\d{2})"
+            line += "\nPartial: 5.00"
+        result = _ch2_native(monkeypatch, ocr_pdf, line, packs=[vendor])
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert _amounts(result) == (Decimal("5.00") if mode == "partial" else None, None, None)
+    assert "gst_blank" not in result.provenance
 
 
 def _unexpected_adapter(*args):
