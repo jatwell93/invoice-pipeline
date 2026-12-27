@@ -732,6 +732,58 @@ def test_ch2_native_totals(monkeypatch, ocr_pdf, line, expected):
     assert "gst_blank" not in result.provenance
 
 
+@pytest.mark.parametrize(("line", "expected", "blank"), [
+    ("**7 Days of receipt of order. 100.00 10.00 110.00** - Goods remain ours - until paid. Totals in AUD Payment Terms - see over",
+     ("100.00", "10.00", "110.00"), False),
+    ("**7 Days of receipt of order..00 100.00 10.00 110.00** - Goods remain ours - until paid. Totals in AUD Payment Terms - see over",
+     ("100.00", "10.00", "110.00"), False),
+    ("**7 Days of receipt of order..00 4.50.45 4.95**", ("4.50", "0.45", "4.95"), False),
+    ("**7 Days of receipt of order. 100.00 10.00 110.00**", ("100.00", "10.00", "110.00"), False),
+    ("**7 Days of receipt of order..00 100.00** - Goods remain ours - until paid. Totals in AUD Payment Terms - see over",
+     ("100.00", "0.00", "100.00"), True),
+], ids=["A", "B", "C", "D", "E"])
+def test_ch2_native_ending_accepts(monkeypatch, ocr_pdf, line, expected, blank):
+    result = _ch2_native(monkeypatch, ocr_pdf, line)
+    assert _amounts(result) == tuple(map(Decimal, expected))
+    assert result.accepted
+    if blank:
+        assert result.provenance["gst_blank"] is True
+    else:
+        assert "gst_blank" not in result.provenance
+
+
+_CH2_ENDING = "** - Goods remain ours - until paid. Totals in AUD Payment Terms - see over"
+_CH2_EXTRA = _CH2_ENDING.replace("Totals in AUD", "Totals in AUD 4.00")
+
+
+@pytest.mark.parametrize("line", [
+    *[
+        f"**7 Days of receipt of order.{amounts}"
+        for ending in (_CH2_ENDING, _CH2_EXTRA)
+        for amounts in (
+            f" 2.00 100.00 10.00 110.00{ending}",
+            f" 100.00 10.00 110.00 4.00{ending}",
+            f".00 100.00 10.00{ending}",
+            f" 100.00\n10.00 110.00{ending}",
+            f".00 100.00{ending}\n10.00 110.00",
+        )
+    ],
+    f"**7 Days of receipt of order. 100.00 10.00 110.00{_CH2_EXTRA}",
+    f"**7 Days of receipt of order..00 100.00{_CH2_EXTRA}",
+    "**7 Days of receipt of order..00 100.00-**",
+    "**7 Days of receipt of order. 100.00 10.00 110.00-**",
+    "**7 Days of receipt of order..00 100.00CR**",
+    "**7 Days of receipt of order. 100.00 10.00 110.00.5**",
+    f"**7 Days of receipt of order..00 100.00{_CH2_ENDING}\n**10.00 110.00**",
+    "**7 Days of receipt of order..00 100.00**\n|**10.00**|**110.00**|",
+])
+def test_ch2_native_ending_refuses(monkeypatch, ocr_pdf, line):
+    result = _ch2_native(monkeypatch, ocr_pdf, line)
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert _amounts(result) == (None, None, None)
+    assert "gst_blank" not in result.provenance
+
+
 @pytest.mark.parametrize(("old", "new", "field"), [
     ("|Date:|13/11/2026|", "", "invoice_date"),
     (" RI|", " R1|", "invoice_number"),
