@@ -1,8 +1,10 @@
 """Synthetic contract tests; all source files are generated in pytest tmp_path."""
 
+import json
 import re
 import sys
 import zipfile
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
@@ -791,6 +793,49 @@ def test_ch2_blank_gst_requires_native_evidence(monkeypatch, ocr_pdf, mode):
     assert not result.accepted and result.exception.code == "validation_failed"
     assert _amounts(result) == (Decimal("5.00") if mode == "partial" else None, None, None)
     assert "gst_blank" not in result.provenance
+
+
+@pytest.mark.parametrize("blank", [True, False], ids=["inferred", "printed"])
+def test_zero_gst_ledgers_exact_cents(monkeypatch, ocr_pdf, tmp_path, blank):
+    line = "receipt of order..00 100.00" if blank else "receipt of order. 100.00 0.00 100.00"
+    result = _ch2_native(monkeypatch, ocr_pdf, line)
+    assert result.accepted and all(v.ok for v in result.verdicts)
+    assert _amounts(result) == (Decimal("100.00"), Decimal("0.00"), Decimal("100.00"))
+    with closing(Ledger(":memory:", archive=tmp_path / "archive")) as ledger:
+        assert ledger.process(result, ocr_pdf.read_bytes()).state == "ledgered"
+        [row] = ledger.table_rows("Invoices")
+        assert (row["subtotal_cents"], row["gst_cents"], row["total_cents"]) == (10000, 0, 10000)
+        provenance = json.loads(row["provenance_json"])
+        if blank:
+            assert provenance["gst_blank"] is True
+        else:
+            assert "gst_blank" not in provenance
+
+
+@pytest.mark.parametrize(("subtotal", "gst", "total", "failed"), [
+    ("100.00", "5.00", "105.00", ["gst"]),
+    ("100.00", None, "100.00", ["required:gst", "money"]),
+    ("100.00", "0.00", "100.01", ["gst"]),
+    ("0.10", "0.00", "0.11", ["gst"]),
+    ("100.00", "10.04", "110.04", ["gst"]),
+    ("100.00", "9.96", "109.96", ["gst"]),
+], ids=["mixed", "missing", "zero-mismatch", "zero-within-both-tolerances", "above", "below"])
+def test_gst_rail_rejections(monkeypatch, ocr_pdf, tmp_path, subtotal, gst, total, failed):
+    text = invoice_text(total=total).replace("Ex GST: 100.00", f"Ex GST: {subtotal}")
+    text = text.replace("\nGST: 10.00\n", f"\nGST: {gst}\n" if gst is not None else "\n")
+    install_pdf(monkeypatch, text)
+    result = process(ocr_pdf, packs=[pack()], entities=ENTITIES)
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert result.exception.evidence["codes"] == failed
+    with closing(Ledger(":memory:", archive=tmp_path / "archive")) as ledger:
+        assert ledger.process(result, ocr_pdf.read_bytes()).state == "exception"
+        assert not ledger.table_rows("Invoices")
+
+
+@pytest.mark.parametrize(("gst", "total"), [("10.03", "110.03"), ("9.97", "109.97")], ids=["upper", "lower"])
+def test_gst_rail_inclusive_tolerance(monkeypatch, ocr_pdf, gst, total):
+    result = _ch2_native(monkeypatch, ocr_pdf, f"receipt of order. 100.00 {gst} {total}")
+    assert result.accepted and all(v.ok for v in result.verdicts)
 
 
 def _unexpected_adapter(*args):

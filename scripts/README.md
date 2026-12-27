@@ -90,6 +90,8 @@ python3 scripts/redact_diagnose.py FILE.pdf --try-redact
 
 ## Local OCR comparison
 
+> **Parked (NU-17):** CH2 originals have native text. Do not run this comparison unless a supplier sends true scans with no usable text layer.
+
 This is the owner-run NU-17 engine decision from PLAN.md §7. It compares the
 two local OCR adapters on real CH2 PDFs. Documents that
 already have a usable text layer are not eligible — they never reach the OCR
