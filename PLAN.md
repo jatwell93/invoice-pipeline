@@ -1,8 +1,8 @@
 # Invoice Pipeline Plan
 
-**Updated:** 25 December 2026
+**Updated:** 27 December 2026
 **Development workflow:** All work runs through t3code.
-**Current milestone:** Step 8b is complete. Next is the owner's CH2 OCR comparison and engine decision (Step 8c, NU-17). OCR remains disabled for intake.
+**Current milestone:** Step 8b is complete. Step 8c reads CH2 invoices as native text. The owner's check on unseen invoices is pending. The OCR comparison (NU-17) and enablement (8d) are parked; intake OCR remains disabled.
 
 ---
 
@@ -22,7 +22,7 @@ Three findings since rev. 2 collapse most of the original design's cost:
 
 ## 2. Target architecture (single Python service)
 
-This section describes the target. See §8 for what is implemented and §13 for owner sign-off. The LLM fallback is a stub. OCR is available for the owner-run comparison only; intake OCR and alert delivery are not enabled.
+This section describes the target. See §8 for what is implemented and §13 for owner sign-off. The LLM fallback is a stub. The owner-run OCR comparison is parked. Intake OCR and alert delivery are not enabled.
 
 ```
 watched folder (v1 dev) / invoices mailbox (IMAP poll, every N min)
@@ -52,8 +52,8 @@ Deterministic extraction → typed fields (Decimal / integer cents only)
 Entity match (bill-to ABN / name → store)
         │
         ▼
-Validation rail: ABN checksum · GST≈10% (supplier docs only — Fred rows
-carry GST-free lines) · ex+gst=inc · credit sign+ref · date sanity ·
+Validation rail: ABN checksum · supplier GST≈10% or zero with ex=inc ·
+ex+gst=inc · credit sign+ref · date sanity ·
 business-key dedup: entity + supplier + normalised invoice number
 (same key with a changed total → exception; tolerate Fred's "-2" multi-part suffixes)
         │
@@ -61,6 +61,10 @@ business-key dedup: entity + supplier + normalised invoice number
         ▼
 Ledger (sqlite, source of truth) → generated xlsx views + document archive
 ```
+
+**Supplier GST rule (owner-approved 2026-12-27):** Non-zero GST must be within $0.03 of 10% of the ex-GST amount. For a wholly GST-free invoice, GST must be exactly zero and the ex-GST amount must equal the total exactly. The separate $0.02 total tolerance does not relax that equality. Missing GST fails validation. Only the native CH2 pack can supply zero for blank columns: a zero rebate followed by a single amount on the receipt line supplies both subtotal and total, with `gst_blank=true` in provenance. Fred rows use their own checks.
+
+**Known limit:** Invoices mixing taxed and GST-free items remain exceptions when their GST falls between the two accepted cases. Follow-up: check tax from the item lines before supporting mixed invoices.
 
 **Spike evidence:** 4/4 PDFs classified and fully extracted; the API "ADJUSTMENT NOTE" decoy caught by rule order + negative-total rail; Fred report parses 9 suppliers / 161 lines and reconciles all declared totals.
 
@@ -83,10 +87,10 @@ A failed rail check is never a low-confidence ledger row; it is an exception. Lo
 
 **Planned LLM fallback (NU-11):** Gemini flash (australia-southeast1) for template misses and low-confidence extractions — cents/month at this volume. Output is untrusted and accepted only through the same validation rail. **LLM-extracted rows are flagged `unconfirmed` in the ledger and exceptions view until the owner confirms them or a pack is added.** On a successful fallback the service drafts a candidate pack for the owner to approve, so the fallback shrinks over time.
 
-**OCR stage (image-only PDFs, after the native-text thin path):** CH2 is the only supplier sending image-only invoices, roughly 10–15% of volume. Until NU-14 and the §7 engine comparison are complete, image-only documents go to exceptions without blocking native-text go-live. The images are clean renders of the same layout as the supplier's text PDFs, with no scan degradation, so OCR accuracy should be high once enabled.
+**OCR stage (only after native text is ruled out):** The owner found a usable text layer in all 10 CH2 PDFs checked. The logo consists of 650 one-pixel-high image strips, causing pdf-inspector to label the files `image_based`. For image-labelled PDFs, the pipeline reads the pages offline with OCR off. If every page reports `native` and the joined markdown contains a word, the pipeline keeps the detected `pdf_type` and confidence, records `pdf_type_overridden=true` and uses native text without an OCR cap. True scans still go to exceptions in normal intake.
 
 - **When it runs:** only when pdf-inspector finds no usable text layer. Documents with a usable text layer never go through OCR, including `mixed` ones such as `example_1`.
-- **Engine:** local only, so nothing leaves the machine. The owner compares the opt-in Tesseract and pdf-inspector adapters through the same `OCRBackend` contract (§7). No engine is selected by default.
+- **Engine:** local only, so nothing leaves the machine. If a supplier sends true scans, the owner can compare the opt-in Tesseract and pdf-inspector adapters through the same `OCRBackend` contract (§7). No engine is selected by default.
 - **Output:** the OCR text is turned into the same markdown shape as the text path, then goes through the same vendor pack, entity match and validation rail. Packs for OCR-only suppliers use anchors tolerant of OCR misreads (`O`/`0`, `l`/`1`, `S`/`5`, stray spaces in numbers).
 - **Safety net:** the arithmetic rail (ex + GST = inc, line sum = total) and the ABN checksum are the checks that catch a misread digit. An OCR-path row that fails any check is an exception, never a ledger row.
 - **Flags:** each row stores `text_source` (`native` | `ocr`) and the OCR engine and version, next to `extraction_method`. The owner sees `OCR` in the ledger and pay-run alongside the confidence band.
@@ -153,6 +157,7 @@ Kept at full rigor: supplier master (aliases, ABNs, terms — now seeding the ve
 - **Automated tests:** committed synthetic fixtures defend classification, validation, deduplication, ledger and reconciliation contracts in CI. Redacted real-layout fixtures remain git-ignored in `fixtures/redacted/`, pass `scripts/leak_scan.py`, metadata/image checks and recorded visual review before local use. Tests that specifically need local fixtures may skip clearly, but the equivalent core contract must remain covered by synthetic CI fixtures.
 - **End-to-end matrix:** exercise the same invoice attached twice; the same invoice regenerated with different bytes; the same invoice number from two suppliers; a changed total under an existing business key; partial and combined payments; one credit applied to several invoices; a late invoice after month close; a stale pay-run import; and a crash after archiving followed by retry. Also cover corrupt, encrypted, unsupported and multi-attachment inputs as exception/disposition cases.
 - **Go-live check:** run mailbox intake against the owner's manual list for at least two weeks **and through one complete month-end Fred reconciliation, NAB import and pay-run cycle**. Every eligible attachment must have one terminal disposition; there must be no silent miss, duplicate payable row or unresolved stale import. The owner confirms all `unconfirmed` rows.
+- **CH2 owner check — pending:** On unseen real invoices, compare the native invoice number, dates and amounts against the originals, including blank GST where present. Confirm the ledger or exception disposition and report only safe aggregate results.
 
 ### v1.1 — Laya (or JEV) comparison
 
@@ -167,15 +172,15 @@ Goal: learn what a local typed-decision model adds over the keyword rules, witho
 - **Decoys are scored separately.** Report results on the decoy set on its own, because that is where the models can show a difference. Each decoy has an expected class and an expected Low/exception outcome. A decoy that lands in the ledger as High confidence is a failure.
 - **Confidence check:** for every approach, compare confidence against correctness. A useful confidence score puts the wrong or ambiguous documents in the Low band.
 
-### OCR engine comparison (v1 decision)
+### OCR engine comparison (parked)
 
-The owner compares engines locally on real CH2 documents.
+NU-17 is not needed for CH2. Reopen only if a supplier sends true scans with no usable native text. If reopened, the owner compares engines locally:
 
-- **Corpus:** at least 10 image-only invoices from CH2, spanning different totals, line counts and any credit notes or statements they send as images.
+- **Corpus:** at least 10 true scans from that supplier, spanning different totals, line counts and any credit notes or statements sent as images.
 - **Measure per engine:** key-field exact-match (invoice number, date, ABN, ex-GST, GST, total); digit-level misreads; how often the arithmetic rail rejects a misread; how often a wrong value passes the rail (this must be zero); run time per document; install size and setup effort on the owner's machine.
 - **Decision rule (set before running):** pick the engine with zero rail-passing wrong values on the corpus. If both pass, pick the one that is easier to install and run. If neither does, those documents go to exceptions for manual entry and the plan is revisited.
 - **Fallback to native text:** if the supplier can be asked to send the original PDF with a text layer, that removes the OCR path for them entirely. This is a `needs-user` request (NU-15), not a dependency.
-- **Result (NU-17):** _pending_ - engine, version, corpus size, rail-passing wrong values, and the decision. Paste only the script's JSON summary; it holds counts, rates and timings, no document content.
+- **Result (NU-17):** Parked. No comparison result recorded and no engine selected.
 
 ## 8. Build order and status
 
@@ -189,9 +194,9 @@ A checked item means its implementation is merged on `main`; it does not certify
 - [x] **6. `payrun`** (`ee0cc71`, PR #9) - per-store workbook generation, immutable run ID and revisions, guarded Y/N + notes import, and prior-month import before rollover. Owner scheduling and the trigger remain Step 9; live month-end acceptance remains NU-13.
 - [x] **7. `evidence`** - authenticated PAID email intake, optional evidence archive and matching to owner-evidenced Payments (see §3). Bank allocations remain authoritative. Live mailbox and trusted sender confirmation: NU-10.
 - [x] **8a. `ocr-path`** (`1ac8e5f`, PR #12) - engine-agnostic `ocr(image) -> lines + scores` seam, image-only routing, `text_source`/engine columns, Medium cap + `unconfirmed`, opt-in OCR-tolerant anchors, and the owner-run comparison script `scripts/ocr_compare.py`. No engine is configured, so image-only files still go to exceptions.
-- [x] **8b. `ocr-adapters`** - Opt-in `OCRBackend` adapters for Tesseract (system Tesseract and Poppler binaries) and pdf-inspector (offline models), a labels template and an owner runbook in `scripts/README.md`. CI needs no OCR engine setup or new Python dependencies. The owner approved the NU-14 redacted pair on 2026-12-24 and confirmed CH2 (Clifford Hallam Healthcare Pty Ltd) as the only image-only supplier on 2026-12-25. The existing `clifford-hallam` pack now uses `ocr_fallback` for receipt-line totals and rejects damaged invoice suffixes. Invoice-number scoring uses the ledger's business key. No engine was selected or enabled for intake.
-- [ ] **8c. `ocr-decision`** (owner) - NU-17: run the §7 comparison and record the result. No agent run. tesseract 5.3.4
-- [ ] **8d. `ocr-enable`** (agent run) - pin the chosen engine as an optional extra, turn on the OCR path for watched-folder and mailbox intake behind configuration, and add install notes. If 8c found no safe engine, replace this step with "image-only stays manual entry". **Needs before run:** NU-17 (open).
+- [x] **8b. `ocr-adapters`** - Opt-in `OCRBackend` adapters for Tesseract (system Tesseract and Poppler binaries) and pdf-inspector (offline models), a labels template and an owner runbook in `scripts/README.md`. CI needs no OCR engine setup or new Python dependencies. The owner approved the NU-14 redacted CH2 (Clifford Hallam Healthcare Pty Ltd) pair on 2026-12-24. Those flattened copies are image-only; the originals checked by the owner have native text. The existing `clifford-hallam` pack now uses `ocr_fallback` for receipt-line totals and rejects damaged invoice suffixes. Invoice-number scoring uses the ledger's business key. No engine was selected or enabled for intake.
+- [ ] **8c. `ch2-native`** (agent run) - Recover native text behind image labels, parse CH2 table cells and exact receipt totals, and validate wholly GST-free invoices. OCR stays disabled. The owner's unseen-invoice check (§7) is pending; this is not pilot acceptance.
+- [ ] **8d. `ocr-enable`** (parked) - Not needed for CH2. Reopen only if a supplier sends true scans. **Needs before run:** NU-17 (parked). Enable an optional local engine for folder and mailbox intake only after a safe owner decision; otherwise keep scans in exceptions.
 - [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.
 - [ ] **10. `v1.1`** - Laya shadow classifier and comparison report, outside the v1 critical path.
 
@@ -217,11 +222,11 @@ The Python package, privacy ignore rules and leak-scan script are in place (`3a2
 | NU-10 | Create a Gmail app password, store it in the git-ignored owner-only secrets file, confirm the owner's PAID sending addresses and validate the provider's Authentication-Results format locally | Secrets file exists with `0600` permissions; mailbox connection succeeds; addresses are listed; an owner test message passes the configured authserv-id and DMARC checks. Unsupported provider properties can cause rejection even with a DMARC pass. | `ingest`, `evidence` |
 | NU-11 | Confirm a paid, Australian-region Gemini tier and check its data-use terms; create the API credentials | Terms checked and noted; key stored in secrets | LLM fallback |
 | NU-12 | Choose the backup target (external disk or cloud folder) | Target chosen and writable | `ops` |
-| NU-14 | Provide image-only invoices from the main image-sending supplier: at least 10 real files in the private folder, plus two redacted by black boxes for the shared fixtures (see §12.3: text-based anonymisers cannot edit image content, so redact the image itself, check no buyer text remains under or beside the boxes, and strip PDF metadata) | Real files in the private folder; two redacted files pass the §12.4 leak scan and a visual check |  8b (redacted pair), NU-17 (all 10 files) |
-| NU-15 | Ask that supplier whether they can send the original PDF with a text layer instead of an image | Answer recorded; if yes, the OCR path for that supplier is retired | Nothing (optional) |
+| NU-14 | Provide the redacted CH2 pair for adapter tests. Flatten opaque redactions, strip metadata and follow §12.4. | Both copies pass the leak scan and visual review (owner approved 2026-12-24). The originals checked have native text. | 8b (done) |
+| NU-15 | If a supplier sends true scans, ask whether they can send originals with a text layer instead | Answer recorded; if yes, the OCR path for that supplier is retired | Nothing (optional) |
 | NU-13 | During the live check, confirm `unconfirmed` rows and compare the ledger with the manual list through at least two weeks and one full month-end Fred/NAB/pay-run cycle | Every eligible attachment has one terminal disposition; no silent miss or duplicate payable row; month-end variances are reason-coded | Go-live |
 | NU-16 | Provide a redacted NAB transaction CSV that preserves headers, date/amount/reference formats and includes synthetic or redacted examples of one invoice payment and one combined payment | Local fixture passes §12.4 review; expected allocations are recorded by safe ID | Pilot bank-format validation and live pay-run acceptance |
-| NU-17 | Install Tesseract and Poppler and download/verify pdf-inspector's offline OCR models outside the sandbox per the 8b runbook; label the NU-14 image-only files from the originals in the private OCR corpus; run the comparison in the sandbox with Tesseract and pdf-inspector, then apply the §7 decision rule | The §7 "Result" line is filled in, and the chosen engine has zero rail-passing wrong values across meaningful rail coverage (or "neither" is recorded) | 8d |
+| NU-17 | **Parked; not needed for CH2.** Reopen only if a supplier sends true scans. The owner installs Tesseract and Poppler and verifies offline models outside the sandbox per the 8b runbook, labels the private scan corpus and runs both engines in the sandbox. | Record only the safe aggregate result in §7: zero rail-passing wrong values with meaningful coverage for the selected engine, or explicitly choose neither. | 8d (parked) |
 
 ## 10. Open inputs needed from owner
 

@@ -17,6 +17,7 @@ from .ocr import OCR_KEY_LINE_THRESHOLD, OCRBackend
 from .sources import SourceError, read_source
 from .validation import validation_rail
 from .vendors import (
+    apply_field,
     extract_field_captures,
     extract_fields,
     load_packs,
@@ -221,6 +222,12 @@ def process(
     else:
         captures = {}
         raw = extract_fields(source.text, vendor.pack)
+        blank_gst = vendor.pack.get("blank_gst")
+        if blank_gst is not None and all(raw[name] is None for name in ("ex_gst", "gst", "inc_gst")):
+            amount = apply_field(source.text, blank_gst)
+            if amount is not None:
+                raw.update(ex_gst=amount, gst="0.00", inc_gst=amount)
+                provenance["gst_blank"] = True
         supplier_abn = supplier_abn or vendor.pack["abn"]
     fields = _normalize_fields(raw, vendor.pack, entity.entity, supplier_abn)
     validation = validation_rail(kind, fields)

@@ -671,7 +671,10 @@ def test_poll_ocr_routes_and_balances(configured_poll, monkeypatch, caplog, caps
         pdf_type, markdown = native_bodies.get(Path(path).read_bytes(), ("scanned", None))
         return SimpleNamespace(pdf_type=pdf_type, markdown=markdown, page_count=1, confidence=0.98)
 
-    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(process_pdf=inspect))
+    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(
+        process_pdf=inspect,
+        process_pdf_with_ocr=lambda path, **kwargs: SimpleNamespace(pages=[]),
+    ))
     rendered = []
 
     def render(path, index):
@@ -740,6 +743,18 @@ def test_poll_ocr_default_real_image(tmp_path, monkeypatch):
     assert (replay.exceptions, replay.ledgered, replay.documents_archived) == (1, 0, 0)
     assert _rows(config, "SELECT category FROM Exceptions") == [("image_only_pdf",)]
     assert not _rows(config, "SELECT id FROM Invoices")
+
+
+def test_poll_strip_invoice(tmp_path):
+    config = make_config(tmp_path)
+    mail = _mail(synthetic.strip_invoice_pdf())
+    first = _poll(config, FakeMailbox({101: mail}))
+    assert (first.status, _partition(first), first.ledgered, first.documents_archived) == ("completed", (1, 1), 1, 1)
+    replay = _poll(config, FakeMailbox({2: mail}, uidvalidity=3))
+    assert (replay.status, _partition(replay), replay.ledgered, replay.documents_archived) == ("completed", (1, 1), 1, 0)
+    assert _rows(config, "SELECT total_cents, text_source, ocr_engine, ocr_engine_version, review_state FROM Invoices") == [
+        (11000, "native", None, None, "unreviewed"),
+    ]
 
 
 def test_watched_folder_ocr(tmp_path):

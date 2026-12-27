@@ -39,7 +39,11 @@ def validation_rail(kind: str, fields: dict[str, Any]) -> ValidationResult:
     if not all(isinstance(value, Decimal) for value in (ex, gst, total)):
         verdicts.append(_verdict("money", False, "all money fields must be Decimal"))
     else:
-        verdicts.append(_verdict("gst", abs(gst - ex * Decimal("0.10")) <= GST_TOLERANCE, "GST is approximately 10%", ex=str(ex), gst=str(gst)))
+        gst_ok = ex == total if gst == 0 else abs(gst - ex * Decimal("0.10")) <= GST_TOLERANCE
+        verdicts.append(_verdict(
+            "gst", gst_ok, "GST is approximately 10%, or zero with equal subtotal and total",
+            ex=str(ex), gst=str(gst),
+        ))
         verdicts.append(_verdict("total", money_equal(total, ex + gst, TOTAL_TOLERANCE), "ex-GST plus GST equals total", expected=str(ex + gst), actual=str(total)))
 
         if kind == "invoice":
