@@ -56,22 +56,60 @@ Total: {total}
 """
 
 
-def image_only_pdf() -> bytes:
-    """Build a single-page PDF containing only a synthetic gray pixel."""
-    paint = b"q 300 0 0 300 0 0 cm /Im0 Do Q\n"
-    objects = (
+_CH2_LINES = (
+    "Tax Invoice",
+    "Clifford Hallam Healthcare Pty Ltd",
+    "ABN: 38 001 655 554",
+    "Buyer ABN: 46 138 739 580",
+    "Invoice: 812345RI",
+    "Date: 12/03/2026",
+    "Date Due: 11/04/2026",
+    "100.00 10.00 110.00 Totals in AUD",
+)
+
+
+def image_only_pdf(*, invisible_text: bool = False) -> bytes:
+    """Build a single-page PDF painted as one gray image, optionally with hidden text."""
+    return _invoice_pdf(strips=False, invisible_text=invisible_text)
+
+
+def strip_invoice_pdf() -> bytes:
+    """Build a text invoice whose logo strips can mask the native text layer."""
+    return _invoice_pdf(strips=True, invisible_text=False)
+
+
+def _invoice_pdf(*, strips: bool, invisible_text: bool) -> bytes:
+    images, resources, commands = [], [], []
+    for i in range(200 if strips else 1):
+        width = 110 if strips else 1
+        pixels = bytes([i + 32]) * width
+        images.append(
+            b"<< /Type /XObject /Subtype /Image /Width %d /Height 1 /ColorSpace /DeviceGray "
+            b"/BitsPerComponent 8 /Length %d >>\nstream\n" % (width, len(pixels)) + pixels + b"\nendstream"
+        )
+        resources.append(f"/Im{i} {6 + i} 0 R")
+        matrix = f"110 0 0 1 450 {580 + i}" if strips else "600 0 0 800 0 0"
+        commands.append(f"q {matrix} cm /Im{i} Do Q")
+    if strips or invisible_text:
+        commands.append(f"BT /F1 12 Tf {3 if invisible_text else 0} Tr 48 750 Td 22 TL")
+        commands.extend(f"({line}) Tj T*" for line in _CH2_LINES)
+        commands.append("ET")
+    paint = ("\n".join(commands) + "\n").encode("ascii")
+    return _pdf((
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         (
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] "
-            b"/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>"
-        ),
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] "
+            f"/Resources << /Font << /F1 5 0 R >> /XObject << {' '.join(resources)} >> >> "
+            f"/Contents 4 0 R >>"
+        ).encode("ascii"),
         b"<< /Length %d >>\nstream\n" % len(paint) + paint + b"endstream",
-        (
-            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
-            b"/BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream"
-        ),
-    )
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        *images,
+    ))
+
+
+def _pdf(objects) -> bytes:
     pdf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = []
     for index, obj in enumerate(objects, 1):

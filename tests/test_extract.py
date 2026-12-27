@@ -1,13 +1,15 @@
 """Synthetic contract tests; all source files are generated in pytest tmp_path."""
 
+import re
 import sys
 import zipfile
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pdf_inspector
 import pytest
-from synthetic import ENTITIES, image_only_pdf
+from synthetic import ENTITIES, image_only_pdf, strip_invoice_pdf
 
 from pipeline.classify import classify
 from pipeline.entities import match_entity_evidence, valid_abn
@@ -64,7 +66,11 @@ Total: {total}
 
 
 def install_pdf(monkeypatch, markdown, pdf_type="text"):
-    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(process_pdf=lambda _: SimpleNamespace(markdown=markdown, pdf_type=pdf_type, confidence=Decimal("0.98"))))
+    inspected = SimpleNamespace(markdown=markdown, pdf_type=pdf_type, confidence=Decimal("0.98"))
+    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(
+        process_pdf=lambda _: inspected,
+        process_pdf_with_ocr=lambda path, **kwargs: SimpleNamespace(pages=[]),
+    ))
 
 
 def write_zip(path, members):
@@ -522,9 +528,22 @@ def ocr_pdf(tmp_path):
     return path
 
 
-def _inspect_pdf(monkeypatch, pdf_type, markdown, page_count=1):
+def _inspect_pdf(monkeypatch, pdf_type, markdown, page_count=1, *, pages=()):
     inspected = SimpleNamespace(pdf_type=pdf_type, markdown=markdown, page_count=page_count, confidence=0.98)
-    monkeypatch.setitem(sys.modules, "pdf_inspector", SimpleNamespace(process_pdf=lambda _: inspected))
+
+    def probe(path, *, mode, offline):
+        if pdf_type in ("text", "text_based", "mixed"):
+            pytest.fail("unexpected native probe")
+        assert mode == "off" and offline is True
+        return SimpleNamespace(pages=[
+            SimpleNamespace(markdown=text, provenance=SimpleNamespace(source=source))
+            for source, text in pages
+        ])
+
+    monkeypatch.setitem(
+        sys.modules, "pdf_inspector",
+        SimpleNamespace(process_pdf=lambda _: inspected, process_pdf_with_ocr=probe),
+    )
 
 
 def _fake_ocr(pages, *, weak_line=None, score=0.79, engine="fake", version="1.2"):
@@ -662,6 +681,77 @@ def test_image_only_source_real_inspector(ocr_pdf):
     assert source.text == "Line one\nLine two"
     assert [(line.start, line.end, line.score) for line in source.scored_lines] == [(0, 8, 0.80), (9, 17, 0.80)]
     assert rendered == [(ocr_pdf, 0)]
+
+
+def test_image_only_strip_invoice(tmp_path):
+    path = tmp_path / "strip.pdf"
+    path.write_bytes(strip_invoice_pdf())
+    inspected = pdf_inspector.process_pdf(str(path))
+    assert inspected.pdf_type == "image_based"
+    result = process(path, entities=ENTITIES, ocr_backend=OCRBackend(_unexpected_adapter, _unexpected_adapter))
+    assert result.accepted and result.kind == "invoice"
+    assert result.fields["pack_id"] == "clifford-hallam"
+    assert result.fields["invoice_number"] == "812345RI"
+    assert tuple(result.fields[key] for key in ("ex_gst", "gst", "inc_gst")) == (
+        Decimal("100.00"), Decimal("10.00"), Decimal("110.00"),
+    )
+    assert result.provenance["pdf_type"] == "image_based" and result.provenance["pdf_type_overridden"] is True
+    assert result.provenance["confidence"] == inspected.confidence
+    assert not {"text_source", "ocr_engine", "ocr_engine_version"}.intersection(result.provenance)
+    assert not {"confidence", "confidence_band", "confidence_reasons", "review_state"}.intersection(result.fields)
+
+
+@pytest.mark.parametrize("invisible_text", [False, True], ids=["scan", "hidden"])
+def test_image_only_scan(tmp_path, invisible_text):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(image_only_pdf(invisible_text=invisible_text))
+    pages = pdf_inspector.process_pdf_with_ocr(str(path), mode="off", offline=True).pages
+    assert len(pages) == 1
+    has_words = re.search(r"\w", "\n".join(page.markdown for page in pages)) is not None
+    assert not has_words
+    result = process(path, entities=ENTITIES)
+    assert not result.accepted and result.exception.code == "image_only_pdf"
+
+
+def test_image_only_native_pages(monkeypatch, ocr_pdf):
+    pages = [("native", "first"), ("native", ""), ("native", "last")]
+    _inspect_pdf(monkeypatch, "scanned", "decoy", 3, pages=pages)
+    source = read_source(ocr_pdf)
+    assert source.text == "first\n\nlast"
+    assert source.scored_lines == ()
+    assert source.provenance == {
+        "source_type": "pdf", "pdf_type": "scanned", "pdf_type_overridden": True, "confidence": 0.98,
+    }
+
+
+@pytest.mark.parametrize("pages", [
+    [("native", "")],
+    [("native", " |---| ... ")],
+    [("native", "words"), ("fused", "more")],
+    [("ocr", "words")],
+], ids=["empty", "punctuation", "fused", "ocr"])
+def test_image_only_unusable_probe(monkeypatch, ocr_pdf, pages):
+    _inspect_pdf(monkeypatch, "image_based", "decoy", len(pages), pages=pages)
+    with pytest.raises(SourceError) as error:
+        read_source(ocr_pdf)
+    assert error.value.code == "image_only_pdf"
+    backend, rendered = _fake_ocr([["recognized"]] * len(pages))
+    source = read_source(ocr_pdf, ocr_backend=backend)
+    assert source.provenance["text_source"] == "ocr"
+    assert len(rendered) == len(pages)
+
+
+def test_image_only_failed_probe(monkeypatch, ocr_pdf, caplog, capsys):
+    def fail(path, *, mode, offline):
+        raise RuntimeError(f"probe-canary {path}")
+
+    _inspect_pdf(monkeypatch, "scanned", None)
+    monkeypatch.setattr(sys.modules["pdf_inspector"], "process_pdf_with_ocr", fail)
+    result = process(ocr_pdf, entities=ENTITIES, ocr_backend=OCRBackend(_unexpected_adapter, _unexpected_adapter))
+    assert not result.accepted and result.exception.code == result.exception.detail == "source_unreadable"
+    out = capsys.readouterr()
+    diagnostics = str(result.exceptions) + out.out + out.err + caplog.text
+    assert "probe-canary" not in diagnostics and ocr_pdf.name not in diagnostics
 
 
 @pytest.mark.parametrize(("weak_line", "low"), [

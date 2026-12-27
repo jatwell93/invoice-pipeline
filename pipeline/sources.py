@@ -120,7 +120,22 @@ def read_source(path: str | Path, *, ocr_backend: OCRBackend | None = None) -> S
         import pdf_inspector
         inspected = pdf_inspector.process_pdf(str(source))
         pdf_type = str(getattr(inspected, "pdf_type", "unknown"))
+        provenance = {
+            "source_type": "pdf",
+            "pdf_type": pdf_type,
+            "confidence": getattr(inspected, "confidence", None),
+        }
         if pdf_type.casefold() in _IMAGE_ONLY_TYPES:
+            # Logos drawn as many image strips can mask a usable text layer.
+            try:
+                pages = pdf_inspector.process_pdf_with_ocr(str(source), mode="off", offline=True).pages
+                markdown = "\n".join(page.markdown for page in pages)
+                native = all(page.provenance.source == "native" for page in pages)
+            except Exception:
+                raise SourceError("source_unreadable") from None
+            if native and any(char.isalnum() for char in markdown):
+                provenance["pdf_type_overridden"] = True
+                return SourceData(markdown, provenance)
             if ocr_backend is None:
                 raise SourceError("image_only_pdf", "OCR is not enabled in extract step 1")
             try:
@@ -141,14 +156,7 @@ def read_source(path: str | Path, *, ocr_backend: OCRBackend | None = None) -> S
         markdown = getattr(inspected, "markdown", None)
         if markdown is None:
             raise SourceError("source_unreadable", "pdf-inspector returned no markdown")
-        return SourceData(
-            str(markdown),
-            {
-                "source_type": "pdf",
-                "pdf_type": pdf_type,
-                "confidence": getattr(inspected, "confidence", None),
-            },
-        )
+        return SourceData(str(markdown), provenance)
     except SourceError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
