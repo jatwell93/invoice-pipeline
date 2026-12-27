@@ -770,6 +770,12 @@ _CH2_EXTRA = _CH2_ENDING.replace("Totals in AUD", "Totals in AUD 4.00")
     ],
     f"**7 Days of receipt of order. 100.00 10.00 110.00{_CH2_EXTRA}",
     f"**7 Days of receipt of order..00 100.00{_CH2_EXTRA}",
+    "**7 Days of receipt of order..00 100.00-**",
+    "**7 Days of receipt of order. 100.00 10.00 110.00-**",
+    "**7 Days of receipt of order..00 100.00CR**",
+    "**7 Days of receipt of order. 100.00 10.00 110.00.5**",
+    f"**7 Days of receipt of order..00 100.00{_CH2_ENDING}\n**10.00 110.00**",
+    "**7 Days of receipt of order..00 100.00**\n|**10.00**|**110.00**|",
 ])
 def test_ch2_native_ending_refuses(monkeypatch, ocr_pdf, line):
     result = _ch2_native(monkeypatch, ocr_pdf, line)
