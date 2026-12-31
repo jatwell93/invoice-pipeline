@@ -17,6 +17,7 @@ from synthetic import ENTITIES, image_only_pdf, strip_invoice_pdf
 from pipeline.classify import classify
 from pipeline.entities import match_entity_evidence, valid_abn
 from pipeline.extract import main, parse_fred, process, validate_fred
+from pipeline.item_gst import check_items
 from pipeline.ledger import Ledger
 from pipeline.llm import Fallback
 from pipeline.money import parse_money
@@ -699,6 +700,210 @@ def _ch2_native(monkeypatch, path, totals, *, header=_CH2_CELLS, packs=None):
 
 def _amounts(result):
     return tuple(result.fields[key] for key in ("ex_gst", "gst", "inc_gst"))
+
+
+_CH2_SPLIT = """## Line Product Description SSCC UOM excl. GST excl. GST Disc % GST TOTAL
+
+## Supplied (C)ancel
+
+|1.000 1234567|ACME-1234SAMPLE EAR DROPS|.80 8.80|
+|---|---|---|
+|AB-1234|12ML||
+
+EACH 1 8.0032 8.00
+
+2.000 7654321 ACME-AB100SAMPLE WASH 133ML EACH 2 6.0024 12.00 12.00 AB-X100 SAMPLE
+A12345_B12 12345 123 12-A-1234 10:11:12 X **Terms:** **7 Days of receipt of order. 20.00.80 20.80**
+
+|7 Days of receipt of order.|- Goods|.80 20.80|
+"""
+_CH2_WRAPPED = """### Supplied (C)ancel
+1.000 1234 SAMPLE THING 1234
+2 25.0000 50.00 5.00 55.00 1234
+
+A12345 **7 Days of receipt of order.50.00 5.00 55.00** - Goods
+"""
+_CH2_TABLE = """### Supplied (C)ancel
+
+1.000 1234567 SAMPLE TABS 28 X PKT 10
+B 5 12.3456 A-123456
+
+|2.000|7654321|SAMPLE GEL 5X 10/BX|EACH|2|100.0000|200.00|20.00|220.00|
+|---|---|---|---|---|---|---|---|---|
+||A-1234567|SAMPLE|||||||
+|4.000|7654322|SAMPLE WASH 100/5/10ML|EACH|1|30.0000|30.00||30.00|
+A12345 **7 Days of receipt of order. 230.00 20.00 250.00** - Goods
+"""
+_CH2_GAPS = """## Supplied (C)ancel
+2.000 1234567 SAMPLE CREAM 10G EACH 1 100.0000 100.00 10.00 110.00 A-B-12345 1.5L
+5.000 7654321 SAMPLE TABS 2X PKT 10 2 4.0000 8.00.80 8.80 A-B-12345 X
+7.000 7654322 SAMPLE WASH EACH 1 5.0000 5.00 5.00
+A12345 **7 Days of receipt of order. 113.00 10.80 123.80** - Goods
+"""
+
+
+def _no_item_leak(result, caplog):
+    blob = repr((result.exceptions, result.verdicts, result.provenance, caplog.text))
+    for token in ("SAMPLE", "8.0032", "8.80", "12.3456", "200.00", "220.00"):
+        assert token not in blob
+
+
+@pytest.mark.parametrize(("body", "expected", "mixed"), [
+    (_CH2_SPLIT, ("20.00", "0.80", "20.80"), True),
+    (_CH2_WRAPPED, ("50.00", "5.00", "55.00"), False),
+    (_CH2_TABLE, ("230.00", "20.00", "250.00"), True),
+    (_CH2_GAPS, ("113.00", "10.80", "123.80"), True),
+], ids=["split", "wrapped", "table", "gaps"])
+def test_ch2_mixed_gst(monkeypatch, ocr_pdf, body, expected, mixed, caplog):
+    result = _ch2_native(monkeypatch, ocr_pdf, body)
+    assert _amounts(result) == tuple(map(Decimal, expected))
+    assert result.accepted, result.exception
+    assert all(v.ok for v in result.verdicts)
+    if mixed:
+        assert result.provenance["gst_items"] is True
+    else:
+        assert "gst_items" not in result.provenance
+    _no_item_leak(result, caplog)
+
+
+def test_gst_items_wrapped():
+    assert check_items(
+        _CH2_CELLS + _CH2_WRAPPED, Decimal("50.00"), Decimal("5.00"), Decimal("55.00")
+    ) == ("ok", 1)
+
+
+def test_mixed_gst_product_size_is_not_an_amount(monkeypatch, ocr_pdf):
+    result = _ch2_native(monkeypatch, ocr_pdf, _CH2_GAPS.replace("1.5L", "1.25L"))
+    assert result.accepted and result.provenance["gst_items"] is True
+
+
+_CH2_MISSING_TOTAL = _CH2_TABLE.replace("30.00||30.00|", "30.00|||")
+
+
+@pytest.mark.parametrize("body", [
+    pytest.param(_CH2_TABLE.replace("250.00", "250.01"), id="cent"),
+    pytest.param(_CH2_TABLE.replace("230.00 20.00", "231.00 19.00"), id="shifted"),
+    pytest.param(_CH2_TABLE.replace("|20.00|", "|21.00|"), id="misread"),
+    pytest.param(_CH2_MISSING_TOTAL, id="missing-total"),
+    pytest.param(_CH2_TABLE.replace("|1|30.0000|30.00||30.00|", ""), id="missing-row"),
+    pytest.param(_CH2_TABLE.replace("|4.000|", "|2.000|"), id="duplicate"),
+    pytest.param(_CH2_TABLE.replace("B 5 12.3456", "B 5 12.3456 1.00"), id="backorder-charge"),
+    pytest.param(_CH2_TABLE.replace("A12345", "Freight 4.00\nA12345"), id="freight"),
+    pytest.param(_CH2_TABLE.replace("A12345", "Discount 1.00\nA12345"), id="discount"),
+    pytest.param(_CH2_TABLE.replace("EACH|2|", "EACH|3|"), id="quantity"),
+    pytest.param(_CH2_TABLE + "5.000 1234567 SAMPLE EACH 1 4.0000 4.00 4.00", id="late-item"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A-123456\n", "A-123456 30.00\n"), id="borrowed-backorder"),
+    pytest.param(
+        _CH2_MISSING_TOTAL.replace("B 5 12.3456", "C 5 12.3456").replace("A-123456\n", "A-123456 30.00\n"),
+        id="borrowed-cancelled",
+    ),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Freight 30.00\nA12345"), id="borrowed-freight"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Discount 30.00\nA12345"), id="borrowed-discount"),
+    pytest.param(_CH2_TABLE + "Discount 1.00", id="footer"),
+    pytest.param(_CH2_SPLIT.replace("|.80 20.80|", "|.81 20.80|"), id="changed-repeat"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Handling 30.00\nA12345"), id="borrowed-charge"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Freight\n30.00\nA12345"), id="wrapped-freight"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "-30.00\nA12345"), id="negative-tail"),
+    pytest.param(_CH2_TABLE.replace("A12345", "Discount 1.00.\nA12345"), id="punctuated-discount"),
+    pytest.param(_CH2_TABLE.replace("SAMPLE WASH 100/5/10ML", "Freight"), id="priced-freight"),
+    pytest.param(_CH2_TABLE.replace("SAMPLE WASH 100/5/10ML", "Discount"), id="priced-discount"),
+])
+def test_mixed_gst_refuses_unproven_items(monkeypatch, ocr_pdf, body, caplog):
+    result = _ch2_native(monkeypatch, ocr_pdf, body)
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert result.exception.evidence["codes"] == ["gst"]
+    assert [v.code for v in result.verdicts if not v.ok] == ["gst"]
+    assert "gst_items" not in result.provenance
+    _no_item_leak(result, caplog)
+
+
+@pytest.fixture
+def no_gst_items(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected item proof")
+
+    monkeypatch.setattr("pipeline.extract.check_items", unexpected)
+
+
+@pytest.mark.parametrize("mode", ["absent", "false", "credit", "ocr"])
+def test_mixed_gst_requires_native_opted_in_invoice(monkeypatch, ocr_pdf, no_gst_items, mode, caplog):
+    if mode == "ocr":
+        text = (
+            _CH2_INVOICE.partition("Synthetic item")[0]
+            + _CH2_TABLE.partition("A12345")[0]
+            + "Days of receipt of order. 230.00 20.00 250.00\n"
+        )
+        result = _ch2_ocr(monkeypatch, ocr_pdf, text)
+        assert result.provenance["text_source"] == "ocr"
+    elif mode == "credit":
+        result = _ch2_native(
+            monkeypatch, ocr_pdf, _CH2_TABLE, header=_CH2_CELLS.replace("Tax Invoice", "Credit Note")
+        )
+        assert result.kind == "credit_note"
+    else:
+        vendor = next(p for p in load_packs() if p["id"] == "clifford-hallam")
+        if mode == "absent":
+            vendor.pop("mixed_gst_items")
+        else:
+            vendor["mixed_gst_items"] = False
+        result = _ch2_native(monkeypatch, ocr_pdf, _CH2_TABLE, packs=[vendor])
+    assert _amounts(result) == (Decimal("230.00"), Decimal("20.00"), Decimal("250.00"))
+    assert not result.accepted and result.exception.code == "validation_failed"
+    assert "gst" in result.exception.evidence["codes"]
+    assert any(v.code == "gst" and not v.ok for v in result.verdicts)
+    assert "gst_items" not in result.provenance
+    _no_item_leak(result, caplog)
+
+
+@pytest.mark.parametrize(
+    ("body", "accepted"),
+    [
+        (_CH2_WRAPPED, True),
+        ("receipt of order. 100.00 0.00 100.00", True),
+        ("receipt of order. 100.00 10.03 110.03", True),
+        ("receipt of order. 100.00 0.00 100.01", False),
+        ("receipt of order. 100.00", False),
+    ],
+    ids=["taxed", "zero", "boundary", "zero-mismatch", "missing"],
+)
+def test_gst_items_skips_simple_or_ineligible(monkeypatch, ocr_pdf, no_gst_items, body, accepted):
+    result = _ch2_native(monkeypatch, ocr_pdf, body)
+    assert result.accepted is accepted
+    assert "gst_items" not in result.provenance
+
+
+def test_mixed_gst_requires_remaining_verdicts(monkeypatch, ocr_pdf):
+    result = _ch2_native(
+        monkeypatch, ocr_pdf, _CH2_SPLIT, header=_CH2_CELLS.replace("25/12/2026", "25/10/2026")
+    )
+    assert not result.accepted and result.exception.evidence["codes"] == ["due_after_invoice"]
+    assert "gst_items" not in result.provenance
+
+
+def test_mixed_gst_opt_in():
+    assert [p["id"] for p in load_packs() if p.get("mixed_gst_items")] == ["clifford-hallam"]
+
+
+@pytest.mark.parametrize("flag", [None, "true", "false", 0, 1, 2, [], {}])
+def test_mixed_gst_invalid_flag(flag):
+    with pytest.raises(ValueError, match="^vendor_pack_invalid_mixed_gst_items$"):
+        validate_pack({**pack(), "mixed_gst_items": flag})
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_mixed_gst_ledger(monkeypatch, ocr_pdf, tmp_path, accepted):
+    result = _ch2_native(monkeypatch, ocr_pdf, _CH2_SPLIT if accepted else _CH2_MISSING_TOTAL)
+    with closing(Ledger(":memory:", archive=tmp_path / "archive")) as ledger:
+        disposition = ledger.process(result, ocr_pdf.read_bytes())
+        if not accepted:
+            assert disposition.state == "exception"
+            assert not ledger.table_rows("Invoices")
+            assert len(ledger.table_rows("Exceptions")) == 1
+            return
+        assert disposition.state == "ledgered"
+        [row] = ledger.table_rows("Invoices")
+        assert (row["subtotal_cents"], row["gst_cents"], row["total_cents"]) == (2000, 80, 2080)
+        assert json.loads(row["provenance_json"])["gst_items"] is True
 
 
 def test_ch2_native_strip_cells(monkeypatch, tmp_path):

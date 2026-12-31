@@ -52,8 +52,9 @@ Deterministic extraction → typed fields (Decimal / integer cents only)
 Entity match (bill-to ABN / name → store)
         │
         ▼
-Validation rail: ABN checksum · supplier GST≈10% or zero with ex=inc ·
-ex+gst=inc · credit sign+ref · date sanity ·
+Validation rail: ABN checksum · supplier GST≈10% or zero with ex=inc,
+or item-proven on opted-in CH2 native invoices · ex+gst=inc ·
+credit sign+ref · date sanity ·
 business-key dedup: entity + supplier + normalised invoice number
 (same key with a changed total → exception; tolerate Fred's "-2" multi-part suffixes)
         │
@@ -62,9 +63,11 @@ business-key dedup: entity + supplier + normalised invoice number
 Ledger (sqlite, source of truth) → generated xlsx views + document archive
 ```
 
-**Supplier GST rule (owner-approved 2026-12-27):** Non-zero GST must be within $0.03 of 10% of the ex-GST amount. For a wholly GST-free invoice, GST must be exactly zero and the ex-GST amount must equal the total exactly. The separate $0.02 total tolerance does not relax that equality. Missing GST fails validation. Only the native CH2 pack can supply zero for blank columns: a zero rebate followed by a single amount on the receipt line supplies both subtotal and total, with `gst_blank=true` in provenance. Fred rows use their own checks.
+**Supplier GST rule (owner-approved 2026-12-27):** The simple rule accepts non-zero GST within $0.03 of 10% of the ex-GST amount. For a wholly GST-free invoice, GST must be exactly zero and the ex-GST amount must equal the total exactly. The separate $0.02 total tolerance does not relax that equality. Missing GST fails validation. Only the native CH2 pack can supply zero for blank columns: a zero rebate followed by a single amount on the receipt line supplies both subtotal and total, with `gst_blank=true` in provenance. Fred rows use their own checks.
 
-**Known limit:** Invoices mixing taxed and GST-free items remain exceptions when their GST falls between the two accepted cases. Follow-up: check tax from the item lines before supporting mixed invoices.
+**Mixed GST fallback:** If the simple rule fails and GST is positive, a native CH2 invoice can prove GST from its items (`mixed_gst_items=true` in the pack). Each charged item's quantity times its four-place unit price must match its subtotal within one cent. Item GST must be zero or within one cent of 10% of that subtotal. Each subtotal plus GST must equal its line total, and all three sums must match the receipt exactly. Only a fully validated invoice records `gst_items=true`; no item text or amounts enter diagnostics or provenance.
+
+**Known limit:** The fallback refuses mixed credit notes, discounts, freight, OCR text and other suppliers. Missing or unexplained amounts go to exceptions.
 
 **Spike evidence:** 4/4 PDFs classified and fully extracted; the API "ADJUSTMENT NOTE" decoy caught by rule order + negative-total rail; Fred report parses 9 suppliers / 161 lines and reconciles all declared totals.
 
@@ -197,6 +200,7 @@ A checked item means its implementation is merged on `main`; it does not certify
 - [x] **8b. `ocr-adapters`** - Opt-in `OCRBackend` adapters for Tesseract (system Tesseract and Poppler binaries) and pdf-inspector (offline models), a labels template and an owner runbook in `scripts/README.md`. CI needs no OCR engine setup or new Python dependencies. The owner approved the NU-14 redacted CH2 (Clifford Hallam Healthcare Pty Ltd) pair on 2026-12-24. Those flattened copies are image-only; the originals checked by the owner have native text. The existing `clifford-hallam` pack now uses `ocr_fallback` for receipt-line totals and rejects damaged invoice suffixes. Invoice-number scoring uses the ledger's business key. No engine was selected or enabled for intake.
 - [ ] **8c. `ch2-native`** (agent run) - Recover native text behind image labels, parse CH2 table cells and exact receipt totals, and validate wholly GST-free invoices. OCR stays disabled. The owner's unseen-invoice check (§7) is pending; this is not pilot acceptance.
   Fixed CH2 native totals ending in Markdown or prose while still rejecting extra or split amounts.
+  Native CH2 invoices can now pass the mixed GST check using reconciled item lines (§2).
 - [ ] **8d. `ocr-enable`** (parked) - Not needed for CH2. Reopen only if a supplier sends true scans. **Needs before run:** NU-17 (parked). Enable an optional local engine for folder and mailbox intake only after a safe owner decision; otherwise keep scans in exceptions.
 - [ ] **9. `ops`** - systemd scheduling, owner-facing pay-run trigger, daily digest, consistent nightly backup, failed-backup alert, restore test and owner runbook. NU-12.
 - [ ] **10. `v1.1`** - Laya shadow classifier and comparison report, outside the v1 critical path.
