@@ -10,7 +10,7 @@ _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d*)\.\d{2}(?![\w%])(?!\.(?!\d{2}(?!\d)))"
 _GAP = r"(?:[ |]+|(?=\.\d{2}(?!\d)))"  # The reader can join amounts: 8.00.80.
 _MARKER = re.compile(r"(?<![\w.,])(\d{1,3})\.000[ |]+\d{4,8}(?!\w)")
 _ROW = re.compile(
-    r"(?<![\w.,])(?:(\d+)[ |]+)?(\d+)[ |]+"
+    r"(?<![^\s|])(?:(\d+)[ |]+)?(\d+)[ |]+"
     rf"({_PRICE})[ |]+({_AMOUNT})((?:{_GAP}{_AMOUNT})*)"
 )
 _UNSUPPLIED = re.compile(rf"(?<!\w)[BC][ |]+\d+[ |]+{_PRICE}")
@@ -18,6 +18,10 @@ _LOOSE = re.compile(rf"(?<![\w.,]){_AMOUNT}(?:{_GAP}{_AMOUNT})*")
 # Detect leftovers even when punctuation prevents parsing them as a valid item amount.
 _CENTS = re.compile(r"\.\d{2}(?![\w%])")
 _ADJUSTMENT = re.compile(r"\b(?:freight|discount)\b", re.IGNORECASE)
+_RECEIPT = re.compile(
+    rf"\.[ \t|]*(?:0?\.00[ \t|]+)?({_AMOUNT})(?:[ \t|]+|(?=\.))"
+    rf"({_AMOUNT})[ \t|]+({_AMOUNT})(?=[\s|*]|$)"
+)
 _REPEAT = re.compile(
     rf"\s*\|\d+ Days of receipt of order\.\|-[ ]*Goods\|({_AMOUNT})[ ]+({_AMOUNT})\|\s*",
     re.IGNORECASE,
@@ -39,14 +43,21 @@ def _item_tax(ex: Decimal, tail: list[Decimal]) -> Decimal | None:
 
 def check_items(text: str, ex_gst: Decimal, gst: Decimal, inc_gst: Decimal) -> tuple[str, int]:
     """Return a reason and count; only 'ok' proves all three totals exactly."""
-    parts = re.split(r"receipt of order", text, maxsplit=1, flags=re.IGNORECASE)
+    parts = re.split(r"\breceipt of order\b", text, maxsplit=1, flags=re.IGNORECASE)
     if len(parts) != 2:
         return "no_totals_line", 0
     body, receipt = parts
     if _MARKER.search(receipt):
         return "items_after_totals", 0
-    # The pack captures the first receipt line. Only a matching repeated summary can carry more money.
-    for line in receipt.splitlines()[1:]:
+    # The pack can skip a malformed first receipt and capture a later one.
+    lines = receipt.splitlines()
+    totals = _RECEIPT.match(lines[0]) if lines else None
+    if (
+        not totals or _ADJUSTMENT.search(lines[0]) or _CENTS.search(lines[0], totals.end())
+        or tuple(map(_money, totals.groups())) != (ex_gst, gst, inc_gst)
+    ):
+        return "unexplained_amount", 0
+    for line in lines[1:]:
         if _CENTS.search(line):
             repeat = _REPEAT.fullmatch(line)
             if not repeat or (_money(repeat[1]), _money(repeat[2])) != (gst, inc_gst):
@@ -81,8 +92,9 @@ def check_items(text: str, ex_gst: Decimal, gst: Decimal, inc_gst: Decimal) -> t
         if not any(q and abs(Decimal(q) * _money(row[3]) - ex) <= CENT for q in (row[1], row[2])):
             return "quantity_times_price", count
         tail = [_money(a) for a in re.findall(_AMOUNT, row[5])]
-        rest = item[:row.start()] + " " + item[row.end():]
-        loose = [line for line in rest.splitlines() if _CENTS.search(line)]
+        if _CENTS.search(item, row.end()):
+            return "unexplained_amount", count
+        loose = [line for line in item[:row.start()].splitlines() if _CENTS.search(line)]
         if loose:
             if tail or len(loose) != 1:
                 return "unexplained_amount", count
@@ -90,7 +102,10 @@ def check_items(text: str, ex_gst: Decimal, gst: Decimal, inc_gst: Decimal) -> t
             line = loose[0].strip(" |*\t")
             if _MARKER.match(line):
                 amounts = _LOOSE.search(line)
-                if not amounts or not line[:amounts.start()].rstrip().endswith("|"):
+                if not amounts:
+                    return "unexplained_amount", count
+                prefix = line[:amounts.start()]
+                if _CENTS.search(prefix) or not prefix.rstrip().endswith("|"):
                     return "unexplained_amount", count
                 line = line[amounts.start():]
             if not _LOOSE.fullmatch(line):

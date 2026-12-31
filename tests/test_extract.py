@@ -772,6 +772,27 @@ def test_gst_items_wrapped():
     ) == ("ok", 1)
 
 
+@pytest.mark.parametrize("receipt", [
+    " 230.00 20.00 250.00",
+    ". 230.00 20.00 250.00 1.00.",
+    ". 231.00 19.00 250.00",
+    ". 1.00 230.00 20.00 250.00",
+    ". Handling 230.00 20.00 250.00",
+    "",
+], ids=["no-period", "extra", "different", "rebate", "not-immediate", "empty"])
+def test_gst_items_requires_exact_receipt(receipt):
+    text = _CH2_TABLE.partition("receipt of order")[0] + "receipt of order" + receipt
+    reason, _ = check_items(text, Decimal("230.00"), Decimal("20.00"), Decimal("250.00"))
+    assert reason != "ok"
+
+
+@pytest.mark.parametrize("prefix", [".00 ", "|0.00|", "\t0.00\t"])
+def test_mixed_gst_zero_rebate(monkeypatch, ocr_pdf, prefix):
+    body = _CH2_TABLE.replace("order. ", "order." + prefix)
+    result = _ch2_native(monkeypatch, ocr_pdf, body)
+    assert result.accepted and result.provenance["gst_items"] is True
+
+
 def test_mixed_gst_product_size_is_not_an_amount(monkeypatch, ocr_pdf):
     result = _ch2_native(monkeypatch, ocr_pdf, _CH2_GAPS.replace("1.5L", "1.25L"))
     assert result.accepted and result.provenance["gst_items"] is True
@@ -807,6 +828,17 @@ _CH2_MISSING_TOTAL = _CH2_TABLE.replace("30.00||30.00|", "30.00|||")
     pytest.param(_CH2_TABLE.replace("A12345", "Discount 1.00.\nA12345"), id="punctuated-discount"),
     pytest.param(_CH2_TABLE.replace("SAMPLE WASH 100/5/10ML", "Freight"), id="priced-freight"),
     pytest.param(_CH2_TABLE.replace("SAMPLE WASH 100/5/10ML", "Discount"), id="priced-discount"),
+    pytest.param(
+        _CH2_TABLE.replace("7 Days", "Terms: receipt of order. Freight 10.00 7 Days"),
+        id="earlier-receipt-charge",
+    ),
+    pytest.param(_CH2_TABLE.replace("- Goods", "- Discount"), id="receipt-adjustment"),
+    pytest.param(_CH2_TABLE.replace("EACH|1|", "EACH|-1|"), id="negative-quantity"),
+    pytest.param(_CH2_TABLE.replace("EACH|2|", "SAMPLE-2 3 "), id="hyphenated-product-quantity"),
+    pytest.param(_CH2_TABLE.replace("EACH|2|", "SAMPLE 10/2 3 "), id="slashed-product-quantity"),
+    pytest.param(_CH2_SPLIT.replace("DROPS|", "DROPS|Handling 5.00.|"), id="hidden-heading-charge"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Handling\n30.00\nA12345"), id="wrapped-handling"),
+    pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Delivery\n30.00\nA12345"), id="wrapped-delivery"),
 ])
 def test_mixed_gst_refuses_unproven_items(monkeypatch, ocr_pdf, body, caplog):
     result = _ch2_native(monkeypatch, ocr_pdf, body)
