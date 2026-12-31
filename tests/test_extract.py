@@ -793,6 +793,13 @@ def test_mixed_gst_zero_rebate(monkeypatch, ocr_pdf, prefix):
     assert result.accepted and result.provenance["gst_items"] is True
 
 
+@pytest.mark.parametrize("mark", ["\u2013", "-", "\u2022"], ids=["en-dash", "hyphen", "bullet"])
+def test_mixed_gst_repeat_label(monkeypatch, ocr_pdf, mark):
+    body = _CH2_SPLIT.replace("- Goods", f"{mark} Goods supplied on this invoice")
+    result = _ch2_native(monkeypatch, ocr_pdf, body)
+    assert result.accepted and result.provenance["gst_items"] is True
+
+
 def test_mixed_gst_product_size_is_not_an_amount(monkeypatch, ocr_pdf):
     result = _ch2_native(monkeypatch, ocr_pdf, _CH2_GAPS.replace("1.5L", "1.25L"))
     assert result.accepted and result.provenance["gst_items"] is True
@@ -822,6 +829,14 @@ _CH2_MISSING_TOTAL = _CH2_TABLE.replace("30.00||30.00|", "30.00|||")
     pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Discount 30.00\nA12345"), id="borrowed-discount"),
     pytest.param(_CH2_TABLE + "Discount 1.00", id="footer"),
     pytest.param(_CH2_SPLIT.replace("|.80 20.80|", "|.81 20.80|"), id="changed-repeat"),
+    pytest.param(_CH2_SPLIT.replace("|.80 20.80|", "|.80 20.81|"), id="changed-repeat-total"),
+    pytest.param(_CH2_SPLIT.replace("- Goods", "- Goods 1.00"), id="repeat-amount"),
+    pytest.param(_CH2_SPLIT.replace("- Goods", "- Goods|supplied"), id="repeat-extra-cell"),
+    pytest.param(
+        _CH2_GAPS.replace("PKT 10 2 4.0000 8.00.80 8.80", "PKT 10 3 5.0000 50.00 5.00 55.00")
+        .replace("113.00 10.80 123.80", "155.00 15.00 170.00"),
+        id="pack-size-as-quantity",
+    ),
     pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Handling 30.00\nA12345"), id="borrowed-charge"),
     pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "Freight\n30.00\nA12345"), id="wrapped-freight"),
     pytest.param(_CH2_MISSING_TOTAL.replace("A12345", "-30.00\nA12345"), id="negative-tail"),

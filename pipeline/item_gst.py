@@ -10,7 +10,7 @@ _AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d*)\.\d{2}(?![\w%])(?!\.(?!\d{2}(?!\d)))"
 _GAP = r"(?:[ |]+|(?=\.\d{2}(?!\d)))"  # The reader can join amounts: 8.00.80.
 _MARKER = re.compile(r"(?<![\w.,])(\d{1,3})\.000[ |]+\d{4,8}(?!\w)")
 _ROW = re.compile(
-    r"(?<![^\s|])(?:(\d+)[ |]+)?(\d+)[ |]+"
+    r"(?<![^\s|])(\d+)[ |]+"
     rf"({_PRICE})[ |]+({_AMOUNT})((?:{_GAP}{_AMOUNT})*)"
 )
 _UNSUPPLIED = re.compile(rf"(?<!\w)[BC][ |]+\d+[ |]+{_PRICE}")
@@ -23,7 +23,7 @@ _RECEIPT = re.compile(
     rf"({_AMOUNT})[ \t|]+({_AMOUNT})(?=[\s|*]|$)"
 )
 _REPEAT = re.compile(
-    rf"\s*\|\d+ Days of receipt of order\.\|-[ ]*Goods\|({_AMOUNT})[ ]+({_AMOUNT})\|\s*",
+    rf"\s*\|\d+ Days of receipt of order\.\|[^\d|]*\|({_AMOUNT})[ ]+({_AMOUNT})\|\s*",
     re.IGNORECASE,
 )
 
@@ -88,10 +88,11 @@ def check_items(text: str, ex_gst: Decimal, gst: Decimal, inc_gst: Decimal) -> t
             continue
         charged += 1
         row = rows[0]
-        ex = _money(row[4])
-        if not any(q and abs(Decimal(q) * _money(row[3]) - ex) <= CENT for q in (row[1], row[2])):
+        quantity, price, subtotal, tail_text = row.groups()
+        ex = _money(subtotal)
+        if abs(Decimal(quantity) * _money(price) - ex) > CENT:
             return "quantity_times_price", count
-        tail = [_money(a) for a in re.findall(_AMOUNT, row[5])]
+        tail = [_money(a) for a in re.findall(_AMOUNT, tail_text)]
         if _CENTS.search(item, row.end()):
             return "unexplained_amount", count
         loose = [line for line in item[:row.start()].splitlines() if _CENTS.search(line)]
