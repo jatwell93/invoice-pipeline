@@ -430,3 +430,148 @@ def _capture(config: BackupConfig, stage: Path) -> Capture:
     with closing(sqlite3.connect(ledger.as_uri() + "?immutable=1", uri=True)) as db:
         inventory.check_references(db)
     return Capture(digest, counts, tuple(sorted(inventory.verified)), inventory.complete)
+
+
+_SNAPSHOT_FILES = {"ledger.db", "ingest.json", "manifest.json"}
+_STAGE_FILES = _SNAPSHOT_FILES | {"ledger.db-journal", "ledger.db-wal", "ledger.db-shm"}
+_TEMP_NAME = re.compile(r"\.invoice-backup-[0-9a-f]{32}")
+_TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+
+
+def _snapshot_name() -> str:
+    return datetime.now(UTC).strftime(_TIME_FORMAT)
+
+
+def _valid_name(name: str) -> bool:
+    if not re.fullmatch("[0-9]{8}T[0-9]{6}Z", name):
+        return False
+    try:
+        datetime.strptime(name, _TIME_FORMAT)
+    except ValueError:
+        return False
+    return True
+
+
+def _write_snapshot_file(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+
+
+def _regular_at(fd: int, name: str) -> bool:
+    return stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+
+
+def _remove_stage(parent: Path, fd: int, name: str) -> None:
+    if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+        return
+    with _directory(parent, name) as stage:
+        files = set(os.listdir(stage))
+        if not files <= _STAGE_FILES or not all(_regular_at(stage, f) for f in files):
+            return
+        for filename in files:
+            os.unlink(filename, dir_fd=stage)
+        os.fsync(stage)
+    os.rmdir(name, dir_fd=fd)
+    os.fsync(fd)
+
+
+def _clean_object_temps(root: Path) -> None:
+    with (
+        suppress(FileNotFoundError, NotADirectoryError),
+        _directory(root, "archive", "objects") as objects,
+    ):
+        for shard in os.listdir(objects):
+            if not re.fullmatch("[0-9a-f]{2}", shard):
+                continue
+            if not stat.S_ISDIR(os.stat(shard, dir_fd=objects, follow_symlinks=False).st_mode):
+                continue
+            with _directory(root, "archive", "objects", shard) as folder:
+                for name in os.listdir(folder):
+                    if _TEMP_NAME.fullmatch(name) and _regular_at(folder, name):
+                        os.unlink(name, dir_fd=folder)
+                        os.fsync(folder)
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _read_manifest(parent: Path, name: str) -> dict:
+    if not _valid_name(name):
+        raise ValueError
+    with _directory(parent, name) as folder:
+        if set(os.listdir(folder)) != _SNAPSHOT_FILES or not all(
+            _regular_at(folder, f) for f in _SNAPSHOT_FILES
+        ):
+            raise ValueError
+        data = json.loads(_read_regular("manifest.json", dir_fd=folder))
+    if not isinstance(data, dict) or set(data) != {
+        "version", "time", "complete", "ledger_sha256", "ingest_sha256", "row_counts", "objects"
+    }:
+        raise ValueError
+    counts, objects = data["row_counts"], data["objects"]
+    if not (
+        type(data["version"]) is int and data["version"] == 1
+        and data["time"] == name and isinstance(data["complete"], bool)
+        and _is_digest(data["ledger_sha256"]) and _is_digest(data["ingest_sha256"])
+        and isinstance(counts, dict) and counts
+        and all(type(n) is int and n >= 0 for n in counts.values())
+        and isinstance(objects, list) and all(map(_is_digest, objects))
+        and objects == sorted(set(objects))
+    ):
+        raise ValueError
+    return data
+
+
+def _retain(parent: Path, fd: int) -> None:
+    complete = []
+    for name in sorted(os.listdir(fd)):
+        try:
+            if _read_manifest(parent, name)["complete"]:
+                complete.append(name)
+        except (ValueError, OSError, RecursionError):
+            continue
+    monthly = {name[:6]: name for name in complete}
+    keep = set(complete[-30:]) | set(monthly.values())
+    for name in complete:
+        if name not in keep:
+            temporary = ".invoice-backup-" + secrets.token_hex(16)
+            os.rename(name, temporary, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+            _remove_stage(parent, fd, temporary)
+
+
+def run(path: str | Path) -> str:
+    with attempt(path, "run") as config:
+        name = _snapshot_name()
+        parent = config.backup_dir / "snapshots"
+        with _directory(config.backup_dir, "snapshots", create=True) as fd:
+            if name in os.listdir(fd):
+                raise BackupError("backup_failed")
+            for entry in os.listdir(fd):
+                if _TEMP_NAME.fullmatch(entry):
+                    _remove_stage(parent, fd, entry)
+            _clean_object_temps(config.backup_dir)
+            stage = parent / (".invoice-backup-" + secrets.token_hex(16))
+            result = _capture(config, stage)
+            _write_snapshot_file(stage / "ingest.json", config.ingest_bytes)
+            manifest = {
+                "version": 1, "time": name, "complete": result.complete,
+                "ledger_sha256": result.ledger_sha256,
+                "ingest_sha256": sha256(config.ingest_bytes).hexdigest(),
+                "row_counts": result.row_counts, "objects": result.objects,
+            }
+            _write_snapshot_file(stage / "manifest.json", json.dumps(manifest).encode())
+            with _directory(stage) as folder:
+                os.fsync(folder)
+            if name in os.listdir(fd):
+                raise BackupError("backup_failed")
+            os.rename(stage.name, name, src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+            if not result.complete:
+                raise BackupError("backup_failed")
+            _retain(parent, fd)
+            return name

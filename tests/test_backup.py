@@ -809,3 +809,163 @@ def test_capture_refuses_archive_symlinks(populated, side, kind):
     assert linked.is_symlink() and path.read_bytes() == b"screenshot"
     if kind != "objects":
         assert w.extra.content_hash in result.objects
+
+
+@pytest.fixture
+def nightly(populated, monkeypatch):
+    w = populated
+    w.name = "20261231T235959Z"
+    w.snapshots = w.target / "snapshots"
+    monkeypatch.setattr(backup, "_snapshot_name", lambda: w.name, raising=False)
+    return w
+
+
+def test_nightly_layout_and_collision(nightly):
+    w = nightly
+    assert backup.run(w.config_path) == w.name
+    folder = w.snapshots / w.name
+    assert {p.name for p in folder.iterdir()} == {"manifest.json", "ledger.db", "ingest.json"}
+    assert (folder / "ingest.json").read_bytes() == w.ingest_raw
+    assert folder.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in folder.iterdir())
+    raw = (folder / "manifest.json").read_bytes()
+    with closing(sqlite3.connect(w.ledger_db)) as db:
+        counts = {name: db.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]
+                  for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table' "
+                                          "AND name NOT GLOB 'sqlite_*'")}
+    assert json.loads(raw) == {
+        "version": 1, "time": w.name, "complete": True, "row_counts": counts,
+        "ledger_sha256": sha256((folder / "ledger.db").read_bytes()).hexdigest(),
+        "ingest_sha256": sha256(w.ingest_raw).hexdigest(),
+        "objects": sorted(p.name for p in w.archive_dir.glob("objects/*/*")),
+    }
+    assert all(value not in raw for value in (b"acme", b"example.invalid", bytes(w.tmp_path)))
+    with pytest.raises(backup.BackupError, match="backup_failed"):
+        backup.run(w.config_path)
+    assert (folder / "manifest.json").read_bytes() == raw
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_nightly_incomplete(nightly, missing, monkeypatch):
+    w = nightly
+    backup.run(w.config_path)
+    success = status_record(w)["run"]["last_success"]
+    w.name = "20270101T000000Z"
+    source = w.archive_dir / w.image.reference
+    if missing:
+        source.unlink()
+    else:
+        source.write_bytes(b"broken")
+    monkeypatch.setattr(backup, "_retain", lambda *_: pytest.fail("pruned on failure"))
+    with pytest.raises(backup.BackupError, match="backup_failed"):
+        backup.run(w.config_path)
+    folder = w.snapshots / w.name
+    data = json.loads((folder / "manifest.json").read_bytes())
+    assert data["complete"] is False and w.image.content_hash in data["objects"]
+    assert status_record(w)["run"]["last_success"] == success
+    with closing(sqlite3.connect(folder / "ledger.db")) as db:
+        assert db.execute("SELECT count(*) FROM Invoices").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("point", [
+    "stage", "ledger", "ingest.json", "object", "linked", "manifest.json", "rename", "retain",
+])
+def test_nightly_interruption(nightly, point, monkeypatch):
+    w = nightly
+    w.snapshots.mkdir()
+    unrelated = w.snapshots / ".invoice-backup-mine"
+    unrelated.mkdir()
+    owner, attr = {
+        "stage": (backup, "_copy_ledger"), "ledger": (backup, "_copy_ledger"),
+        "object": (os, "link"), "linked": (os, "link"),
+        "rename": (os, "rename"), "retain": (backup, "_retain"),
+    }.get(point, (backup, "_write_snapshot_file"))
+    original = getattr(owner, attr)
+
+    def interrupt(*args, **kwargs):
+        if point in ("stage", "object", "retain"):
+            raise KeyboardInterrupt
+        result = original(*args, **kwargs)
+        if point in ("ledger", "linked", "rename") or args[0].name == point:
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, attr, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            backup.run(w.config_path)
+    first = w.snapshots / w.name
+    assert first.exists() == (point in ("rename", "retain"))
+    if first.exists():
+        assert json.loads((first / "manifest.json").read_bytes())["complete"]
+    w.name = "20270101T010101Z"
+    backup.run(w.config_path)
+    assert unrelated.is_dir()
+    assert list(w.snapshots.glob(".*")) == [unrelated]
+    assert (w.snapshots / w.name / "ledger.db").is_file()
+
+
+def test_nightly_retention(nightly, monkeypatch):
+    w = nightly
+    names = ["20261130T000000Z", "20261201T000000Z", w.name]
+    names += [f"20270101T0000{i:02}Z" for i in range(32)]
+    for w.name in names[:-1]:
+        backup.run(w.config_path)
+    w.name = names[-1]
+    unlink = os.unlink
+
+    def crash_during_pruning(name, **kwargs):
+        unlink(name, **kwargs)
+        if name in {"ledger.db", "manifest.json", "ingest.json"}:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", crash_during_pruning)
+        with pytest.raises(KeyboardInterrupt):
+            backup.run(w.config_path)
+    assert not (w.snapshots / names[4]).exists()
+    assert len(list(w.snapshots.glob(".invoice-backup-*"))) == 1
+    assert (w.snapshots / w.name / "manifest.json").exists()
+    names.append("20270101T000032Z")
+    w.name = names[-1]
+    backup.run(w.config_path)
+    assert {p.name for p in w.snapshots.iterdir()} == {names[0], names[2], *names[-30:]}
+    assert ArchiveWriter(w.target / "archive").read(w.extra.reference) == b"unlinked"
+    for name in ("20261232T000000Z", "notes", "20261202T000000Z"):
+        (w.snapshots / name).mkdir()
+    (w.snapshots / "20261203T000000Z").symlink_to(w.snapshots / names[0])
+    (w.snapshots / names[6] / "unknown").touch()
+    path = w.snapshots / names[7] / "manifest.json"
+    write_json(path, dict(json.loads(path.read_bytes()), complete=False))
+    before = set(w.snapshots.iterdir())
+    w.name = "20270201T000000Z"
+    backup.run(w.config_path)
+    assert before <= set(w.snapshots.iterdir())
+
+
+def test_nightly_bad_ledger_never_published(nightly):
+    w = nightly
+    original = w.ledger_db.read_bytes()
+    w.ledger_db.write_bytes(b"damaged")
+    with pytest.raises(backup.BackupError, match="backup_failed"):
+        backup.run(w.config_path)
+    assert not (w.snapshots / w.name).exists()
+    w.ledger_db.write_bytes(original)
+    backup.run(w.config_path)
+    assert list(w.snapshots.iterdir()) == [w.snapshots / w.name]
+
+
+def test_nightly_recover_only_owned_temps(nightly):
+    w = nightly
+    shard = w.target / "archive" / "objects" / "ff"
+    shard.mkdir(parents=True)
+    temp = shard / (".invoice-backup-" + "a" * 32)
+    temp.touch()
+    unrelated = temp.with_name(temp.name + ".keep")
+    unrelated.touch()
+    w.snapshots.mkdir()
+    unknown = w.snapshots / temp.name
+    unknown.mkdir()
+    (unknown / "notes").touch()
+    backup.run(w.config_path)
+    assert not temp.exists() and unrelated.exists() and (unknown / "notes").exists()
