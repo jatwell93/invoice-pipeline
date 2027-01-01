@@ -1,0 +1,588 @@
+"""Guarded backup attempts: config checks, single-run locks and status records.
+
+Slice 1 covers only the guarded operation context.  Every value here is
+synthetic; the "secrets" file is never meant to be opened.
+"""
+
+import builtins
+import fcntl
+import io
+import json
+import multiprocessing
+import os
+import secrets
+import stat
+from contextlib import closing
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+from payrun_helpers import add_invoice
+
+from pipeline import backup, ingest
+from pipeline.ledger import Ledger
+
+CANARY = "CANARY-INV"
+MARKER = ".invoice-backup-target"
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
+
+
+def update(path, **changes):
+    write_json(path, {**json.loads(path.read_bytes()), **changes})
+
+
+def drop(path, key):
+    data = json.loads(path.read_bytes())
+    data.pop(key, None)
+    write_json(path, data)
+
+
+def expect_config_invalid(world, path=None):
+    with pytest.raises(ingest.ConfigError, match="^config_invalid$"):
+        backup.load_config(path or world.config_path)
+
+
+def status_record(world):
+    return json.loads(world.status_file.read_text(encoding="utf-8"))
+
+
+def live(world):
+    """Materialize the real ledger and archive the configs point at."""
+    with closing(Ledger(world.ledger_db, world.archive_dir)) as ledger:
+        add_invoice(ledger, CANARY, 1234, date(2026, 12, 1))
+
+
+def refused(world, category, operation="run"):
+    with pytest.raises(backup.BackupError) as exc, backup.attempt(world.config_path, operation):
+        pytest.fail("guard allowed the operation")
+    assert exc.value.category == category
+
+
+def hold_directory_lock(directory, conn):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    conn.send("locked")
+    conn.recv()
+    # No explicit close: process exit releases the flock.
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = SimpleNamespace(
+        tmp_path=tmp_path, live=tmp_path / "live", ledger_db=tmp_path / "live/ledger.db",
+        archive_dir=tmp_path / "archive", target=tmp_path / "target",
+        marker=tmp_path / "target" / MARKER, status_dir=tmp_path / "status",
+        status_file=tmp_path / "status/status.json", secrets_path=tmp_path / "secrets.json",
+        inputs=tmp_path / "inputs", ingest_path=tmp_path / "inputs/ingest.json",
+        config_path=tmp_path / "inputs/backup.json",
+    )
+    for directory in (w.live, w.target, w.status_dir, w.inputs):
+        directory.mkdir()
+    w.marker.write_bytes(b"target")
+    write_json(w.secrets_path, {"app_password": secrets.token_hex(16)})
+    w.secrets_path.chmod(0o600)
+    write_json(w.ingest_path, {
+        "username": "invoices@example.invalid", "secrets_file": w.secrets_path,
+        "ledger_db": w.ledger_db, "archive_dir": w.archive_dir, "entities": [],
+    })
+    w.ingest_raw = w.ingest_path.read_bytes()
+    write_json(w.config_path, {
+        "ingest_config": w.ingest_path, "backup_dir": w.target, "status_file": w.status_file,
+    })
+    return w
+
+
+@pytest.fixture
+def separate_disks(monkeypatch):
+    """Simulate the backup target living on a different device than the ledger."""
+    monkeypatch.setattr(backup, "_same_device", lambda target, ledger: False)
+
+
+@pytest.fixture
+def secrets_guard(monkeypatch, world):
+    opens = []
+
+    def guard(opener):
+        def checked(path, *args, **kwargs):
+            if not isinstance(path, int):
+                name = os.fsdecode(path)
+                if os.path.abspath(name) == str(world.secrets_path) or (
+                    kwargs.get("dir_fd") is not None and name == world.secrets_path.name
+                ):
+                    pytest.fail("the secrets file must never be opened")
+                opens.append(os.path.abspath(name))
+            return opener(path, *args, **kwargs)
+
+        return checked
+
+    for module in (os, io, builtins):
+        monkeypatch.setattr(module, "open", guard(module.open))
+    return opens
+
+
+def test_attempt_run_success_yields_config_and_records_status(world, separate_disks):
+    live(world)
+    with backup.attempt(world.config_path, "run") as config:
+        assert config.ingest_config == world.ingest_path
+        assert config.backup_dir == world.target
+        assert config.status_file == world.status_file
+        assert config.ledger_db == world.ledger_db
+        assert config.archive_dir == world.archive_dir
+        assert config.ingest_bytes == world.ingest_raw
+    assert stat.S_IMODE(world.status_file.stat().st_mode) == 0o600
+    record = status_record(world)["run"]
+    assert record["category"] == "success"
+    assert record["last_success"] == record["last_attempt"]
+    assert record["last_attempt"].endswith("+00:00")
+    assert sorted(entry.name for entry in world.target.iterdir()) == [MARKER]
+
+
+def test_attempt_accepts_relative_config_path(world, separate_disks, monkeypatch):
+    live(world)
+    monkeypatch.chdir(world.inputs)
+    with backup.attempt("backup.json", "run"):
+        pass
+    assert status_record(world)["run"]["category"] == "success"
+
+
+def test_invalid_operation_rejected_before_any_work(world):
+    with pytest.raises(ValueError), backup.attempt(world.config_path, "bogus"):
+        pass
+    assert not world.status_file.exists()
+
+
+@pytest.mark.parametrize("state", ["present", "missing", "unconfigured"])
+def test_secrets_never_opened_and_ingest_read_once(world, secrets_guard, separate_disks, state):
+    live(world)
+    if state == "missing":
+        world.secrets_path.unlink()
+    elif state == "unconfigured":
+        data = json.loads(world.ingest_path.read_bytes())
+        data.pop("secrets_file", None)
+        write_json(world.ingest_path, data)
+    secrets_guard.clear()
+    with backup.attempt(world.config_path, "run"):
+        pass
+    ingest_key = os.path.abspath(world.ingest_path)
+    assert sum(1 for path in secrets_guard if path == ingest_key) == 1
+    assert status_record(world)["run"]["category"] == "success"
+
+
+def test_attempt_surfaces_config_invalid_without_writes(world):
+    update(world.config_path, backup_dir="relative-name")
+    with pytest.raises(ingest.ConfigError, match="^config_invalid$"), backup.attempt(
+        world.config_path, "run"
+    ):
+        pytest.fail("guard allowed the operation")
+    assert not world.status_file.exists()
+
+
+@pytest.mark.parametrize("which", ["backup", "ingest"])
+@pytest.mark.parametrize("case", ["missing", "malformed", "non_object"])
+def test_config_file_unreadable_rejected(world, which, case):
+    path = world.config_path if which == "backup" else world.ingest_path
+    if case == "missing":
+        path.unlink()
+    elif case == "malformed":
+        path.write_text("{ nope", encoding="utf-8")
+    else:
+        write_json(path, ["not", "object"])
+    expect_config_invalid(world)
+
+
+_FIELD_CASES = [
+    *[
+        (which, key, bad)
+        for which, keys in (
+            ("backup", ("ingest_config", "backup_dir", "status_file")),
+            ("ingest", ("ledger_db", "archive_dir", "secrets_file")),
+        )
+        for key in keys
+        for bad in ("relative-name", 123, None)
+    ],
+    *[
+        (which, key, "missing")
+        for which, keys in (
+            ("backup", ("ingest_config", "backup_dir", "status_file")),
+            ("ingest", ("ledger_db", "archive_dir")),
+        )
+        for key in keys
+    ],
+]
+
+
+@pytest.mark.parametrize("which,key,bad", _FIELD_CASES)
+def test_config_field_rejected(world, which, key, bad):
+    path = world.config_path if which == "backup" else world.ingest_path
+    if bad == "missing":
+        drop(path, key)
+    else:
+        update(path, **{key: bad})
+    expect_config_invalid(world)
+
+
+def test_backup_config_extra_key_rejected(world):
+    update(world.config_path, extra="yes")
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize("key", ["backup_dir", "status_file"])
+def test_backup_config_noncanonical_field_rejected(world, key):
+    update(world.config_path, **{key: world.tmp_path / "x" / ".." / "target"})
+    expect_config_invalid(world)
+
+
+def test_backup_config_nul_field_rejected(world):
+    update(world.config_path, status_file=str(world.status_file) + "\x00tail")
+    expect_config_invalid(world)
+
+
+def test_backup_config_nonregular_rejected(world):
+    world.config_path.unlink()
+    world.config_path.mkdir()
+    expect_config_invalid(world)
+
+
+def test_ingest_config_oversized_number_rejected(world):
+    text = json.dumps(json.loads(world.ingest_path.read_bytes()), indent=2)
+    world.ingest_path.write_text(text[:-1] + ',\n  "huge": ' + "9" * 5000 + "\n}\n")
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize("which", ["backup_dir", "status_file"])
+def test_checkout_target_paths_rejected(world, which):
+    repo = world.tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    update(world.config_path, **{which: repo / "payload"})
+    expect_config_invalid(world)
+
+
+def test_checkout_inputs_allowed(world):
+    (world.inputs / ".git").mkdir()
+    config = backup.load_config(world.config_path)
+    assert config.backup_dir == world.target
+    assert config.status_file == world.status_file
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["live", "live/nested", "live/ledger.db", "archive", "archive/nested", "inputs",
+     "status/status.json", "secrets.json", "."],
+)
+def test_target_overlap_rejected(world, target):
+    update(world.config_path, backup_dir=world.tmp_path / target)
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize(
+    "field,path",
+    [("ledger_db", "target/live/ledger.db"), ("archive_dir", "target/archive"),
+     ("secrets_file", "target/secrets.json")],
+)
+def test_inputs_inside_target_rejected(world, field, path):
+    update(world.ingest_path, **{field: world.tmp_path / path})
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize("which", ["config", "ingest"])
+def test_input_config_inside_target_rejected(world, which):
+    if which == "config":
+        inside = world.target / "backup.json"
+        inside.write_bytes(world.config_path.read_bytes())
+        path = inside
+    else:
+        inside = world.target / "ingest.json"
+        inside.write_bytes(world.ingest_path.read_bytes())
+        update(world.config_path, ingest_config=inside)
+        path = world.config_path
+    expect_config_invalid(world, path)
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["target", "target/status.json", "archive", "archive/status.json", "live/ledger.db",
+     "live/ledger.db-journal", "live/ledger.db-shm", "live/ledger.db-wal", "live/ledger.db.lock",
+     "inputs/ingest.json", "inputs/backup.json", "secrets.json", "inputs", "."],
+)
+def test_status_overlap_rejected(world, status):
+    update(world.config_path, status_file=world.tmp_path / status)
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["live/ledger.db", "archive/nested/secrets.json", "inputs/ingest.json", "inputs/backup.json"],
+)
+def test_secrets_aliasing_rejected(world, path):
+    update(world.ingest_path, secrets_file=world.tmp_path / path)
+    expect_config_invalid(world)
+
+
+@pytest.mark.parametrize(
+    "which,key,target",
+    [
+        ("backup", "backup_dir", "target"),
+        ("backup", "status_file", "inputs/backup.json"),
+        ("backup", "ingest_config", "inputs/ingest.json"),
+        ("ingest", "ledger_db", "live/ledger.db"),
+        ("ingest", "archive_dir", "archive"),
+        ("ingest", "secrets_file", "secrets.json"),
+    ],
+)
+def test_symlinked_input_rejected(world, which, key, target):
+    path = world.config_path if which == "backup" else world.ingest_path
+    alias = world.tmp_path / "alias"
+    alias.symlink_to(world.tmp_path / target)
+    update(path, **{key: alias})
+    expect_config_invalid(world)
+
+
+def test_symlinked_status_parent_rejected(world):
+    alias = world.tmp_path / "status-alias"
+    alias.symlink_to(world.status_dir, target_is_directory=True)
+    update(world.config_path, status_file=alias / "status.json")
+    expect_config_invalid(world)
+
+
+def test_symlinked_config_arg_rejected(world):
+    alias = world.tmp_path / "backup-alias.json"
+    alias.symlink_to(world.config_path)
+    expect_config_invalid(world, alias)
+
+
+def test_hardlinked_status_rejected(world):
+    world.status_file.write_text("{}", encoding="utf-8")
+    os.link(world.status_file, world.tmp_path / "status-alias.json")
+    expect_config_invalid(world)
+    assert world.status_file.read_text(encoding="utf-8") == "{}"
+
+
+def test_hardlinked_ledger_rejected(world):
+    world.ledger_db.write_bytes(b"synthetic-ledger-bytes")
+    os.link(world.ledger_db, world.tmp_path / "ledger-alias.db")
+    expect_config_invalid(world)
+
+
+def test_missing_target_dir_fails_and_records(world):
+    world.marker.unlink()
+    world.target.rmdir()
+    refused(world, "backup_target_missing")
+    record = status_record(world)["run"]
+    assert record["category"] == "backup_target_missing"
+    assert record["last_success"] is None
+    assert not world.target.exists()
+
+
+@pytest.mark.parametrize("kind", ["absent", "directory", "symlink"])
+def test_bad_marker_rejected(world, kind):
+    world.marker.unlink()
+    if kind == "directory":
+        world.marker.mkdir()
+    elif kind == "symlink":
+        world.marker.symlink_to(world.config_path)
+    refused(world, "backup_target_missing")
+    assert status_record(world)["run"]["category"] == "backup_target_missing"
+    names = sorted(entry.name for entry in world.target.iterdir())
+    assert names == ([] if kind == "absent" else [MARKER])
+
+
+@pytest.mark.parametrize("kind", ["absent", "directory"])
+def test_run_requires_existing_regular_ledger(world, separate_disks, kind):
+    if kind == "directory":
+        ledger_dir = world.live / "ledgerdir"
+        ledger_dir.mkdir()
+        update(world.ingest_path, ledger_db=ledger_dir)
+    refused(world, "backup_ledger_missing")
+    assert status_record(world)["run"]["category"] == "backup_ledger_missing"
+    if kind == "absent":
+        assert not world.ledger_db.exists()
+
+
+def test_run_refuses_same_device(world):
+    live(world)
+    refused(world, "backup_target_same_disk")
+    assert status_record(world)["run"]["category"] == "backup_target_same_disk"
+    assert sorted(entry.name for entry in world.target.iterdir()) == [MARKER]
+
+
+def test_restore_needs_marker_but_no_live_ledger(world):
+    with backup.attempt(world.config_path, "restore") as config:
+        assert config.ledger_db == world.ledger_db
+    assert status_record(world)["restore"]["category"] == "success"
+
+
+def test_restore_still_requires_marker(world):
+    world.marker.unlink()
+    refused(world, "backup_target_missing", "restore")
+    assert status_record(world)["restore"]["category"] == "backup_target_missing"
+
+
+def test_missing_status_parent_fails(world):
+    update(world.config_path, status_file=world.tmp_path / "no-such-dir" / "status.json")
+    refused(world, "backup_status_failed")
+    assert not (world.tmp_path / "no-such-dir").exists()
+
+
+def test_status_parent_that_is_a_file_fails(world):
+    blocker = world.tmp_path / "blocker"
+    blocker.write_text("not a directory\n", encoding="utf-8")
+    update(world.config_path, status_file=blocker / "status.json")
+    refused(world, "backup_status_failed")
+    assert blocker.is_file()
+
+
+def test_status_path_that_is_a_directory_fails(world):
+    update(world.config_path, status_file=world.status_dir)
+    refused(world, "backup_status_failed")
+    assert world.status_dir.is_dir()
+    assert list(world.status_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores mode bits")
+def test_unwritable_status_dir_fails(world, separate_disks):
+    live(world)
+    world.status_dir.chmod(0o500)
+    try:
+        # The attempt body succeeds; publication at exit must fail instead.
+        with pytest.raises(backup.BackupError) as exc, backup.attempt(world.config_path, "run"):
+            pass
+        assert exc.value.category == "backup_status_failed"
+    finally:
+        world.status_dir.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not json", "[]", "{}", '{"run": {}}', '{"run":' + "9" * 5000 + "}",
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": "success", "extra": 1}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": "bogus"}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": []}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": {}}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": "backup_already_running"}}',
+        '{"run": {"last_attempt": "not-a-time", "last_success": null, "category": "success"}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00", "last_success": null, "category": "success"}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+01:00", "last_success": null, "category": "success"}}',
+        '{"run": {"last_attempt": "2026-01-01 00:00:00+00:00", "last_success": null, "category": "success"}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": 42, "category": "success"}}',
+        '{"run": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": "success"}, "extra": {}}',
+        '{"bogus": {"last_attempt": "2026-01-01T00:00:00+00:00", "last_success": null, "category": "success"}}',
+    ],
+)
+def test_malformed_status_fails_without_replacing(world, payload):
+    world.status_file.write_text(payload, encoding="utf-8")
+    before = world.status_file.read_bytes()
+    refused(world, "backup_status_failed")
+    assert world.status_file.read_bytes() == before
+
+
+@pytest.mark.parametrize("which", ["status_parent", "backup_target"])
+def test_held_directory_lock_blocks_attempt(world, separate_disks, which):
+    live(world)
+    with backup.attempt(world.config_path, "run"):
+        pass
+    status_before = world.status_file.read_bytes()
+    marker_before = world.marker.read_bytes()
+    lock_dir = world.status_dir if which == "status_parent" else world.target
+    context = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = context.Pipe(duplex=True)
+    process = context.Process(target=hold_directory_lock, args=(str(lock_dir), child_conn))
+    process.start()
+    child_conn.close()
+    try:
+        assert parent_conn.poll(10)
+        assert parent_conn.recv() == "locked"
+        refused(world, "backup_already_running")
+        assert world.status_file.read_bytes() == status_before
+        assert sorted(entry.name for entry in world.target.iterdir()) == [MARKER]
+        assert world.marker.read_bytes() == marker_before
+    finally:
+        parent_conn.send("release")
+        process.join(timeout=30)
+    assert process.exitcode == 0
+    with backup.attempt(world.config_path, "run"):
+        pass
+    assert status_record(world)["run"]["category"] == "success"
+
+
+def test_ingest_poll_lock_does_not_block_backup(world, separate_disks):
+    live(world)
+    with (
+        closing(Ledger(world.ledger_db, world.archive_dir)) as ledger,
+        ingest._poll_lock(ledger.connection),
+        backup.attempt(world.config_path, "run"),
+    ):
+        pass
+    assert status_record(world)["run"]["category"] == "success"
+
+
+def test_status_publication_is_atomic(world, separate_disks):
+    live(world)
+    with backup.attempt(world.config_path, "run"):
+        pass
+    before = world.status_file.read_bytes()
+    with world.status_file.open("rb") as prior:
+        with backup.attempt(world.config_path, "restore"):
+            pass
+        assert prior.read() == before
+    after = status_record(world)
+    assert set(after) == {"run", "restore"}
+
+
+def test_run_and_restore_histories_are_independent(world, separate_disks):
+    live(world)
+    with backup.attempt(world.config_path, "run"):
+        pass
+    with pytest.raises(backup.BackupError, match="^backup_failed$"), backup.attempt(
+        world.config_path, "restore"
+    ):
+        raise RuntimeError("synthetic operation failure")
+    status = status_record(world)
+    assert status["run"]["category"] == "success"
+    assert status["run"]["last_success"] == status["run"]["last_attempt"]
+    assert status["restore"]["category"] == "backup_failed"
+    assert status["restore"]["last_success"] is None
+    with backup.attempt(world.config_path, "restore"):
+        pass
+    status = status_record(world)
+    assert status["run"]["category"] == "success"
+    assert status["restore"]["category"] == "success"
+    assert status["restore"]["last_success"] == status["restore"]["last_attempt"]
+
+
+def test_failed_attempt_preserves_previous_success(world, separate_disks):
+    live(world)
+    with backup.attempt(world.config_path, "run"):
+        pass
+    first = status_record(world)["run"]
+    with pytest.raises(backup.BackupError, match="^backup_failed$"), backup.attempt(
+        world.config_path, "run"
+    ):
+        raise OSError("synthetic operation failure")
+    record = status_record(world)["run"]
+    assert record["category"] == "backup_failed"
+    assert record["last_success"] == first["last_success"]
+
+
+def test_operation_error_exposes_only_safe_category(world, separate_disks):
+    live(world)
+    canary = "CANARY-SECRET-VALUE-7f3d9a"
+    with pytest.raises(backup.BackupError) as exc, backup.attempt(world.config_path, "run"):
+        raise OSError(canary)
+    assert exc.value.category == "backup_failed"
+    assert canary not in str(exc.value)
+    assert canary not in repr(exc.value)
+    raw = world.status_file.read_bytes()
+    assert canary.encode() not in raw
+    assert json.loads(raw)["run"]["category"] == "backup_failed"
+
+
+def test_blocking_io_error_is_not_already_running(world, separate_disks):
+    live(world)
+    with pytest.raises(backup.BackupError, match="^backup_failed$"), backup.attempt(
+        world.config_path, "run"
+    ):
+        raise BlockingIOError("synthetic busy signal")
