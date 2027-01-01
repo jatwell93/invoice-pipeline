@@ -1,0 +1,5 @@
+{
+  "ingest_config": "<absolute path of the ingest configuration file>",
+  "backup_dir": "<absolute path of the backup target folder>",
+  "status_file": "<absolute path of the backup status file>"
+}
