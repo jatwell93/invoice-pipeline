@@ -5,16 +5,20 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import secrets
+import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import Literal
 
-from . import ingest
+from . import evidence, ingest
+from .archive import ArchiveError, ArchiveWriter
 
 MARKER_NAME = ".invoice-backup-target"
 _BACKUP_KEYS = frozenset({"ingest_config", "backup_dir", "status_file"})
@@ -270,3 +274,159 @@ def attempt(path: str | Path, operation: Literal["run", "restore"]) -> Iterator[
                 _publish_status(
                     dir_fd, config.status_file.name, operation, stamp, category, previous
                 )
+
+
+@dataclass(frozen=True)
+class Capture:
+    ledger_sha256: str
+    row_counts: dict[str, int]
+    objects: tuple[str, ...]
+    complete: bool
+
+
+def _copy_ledger(source: Path, destination: Path) -> dict[str, int]:
+    with closing(sqlite3.connect(source.as_uri() + "?mode=rw", uri=True)) as live:
+        destination.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(destination)) as db:
+            live.backup(db)
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                raise BackupError("backup_failed")
+            tables = db.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+            )
+            counts = {}
+            for (name,) in tables:
+                quoted = name.replace('"', '""')
+                counts[name] = db.execute(f'SELECT count(*) FROM "{quoted}"').fetchone()[0]
+            return counts
+
+
+@contextmanager
+def _directory(root: Path, *parts: str, create: bool = False) -> Iterator[int]:
+    """Pin each archive directory so a swapped symlink cannot redirect an operation."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        fd = os.open(root, flags)
+        stack.callback(os.close, fd)
+        for part in parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    os.fsync(fd)
+            fd = os.open(part, flags, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def _verified(fd: int, digest: str, *, temporary: str | None = None) -> bytes:
+    data = _read_regular(temporary or digest, dir_fd=fd)
+    if sha256(data).hexdigest() != digest:
+        raise ArchiveError("archive_integrity_failed")
+    return data
+
+
+def _publish_object(fd: int, digest: str, data: bytes) -> None:
+    temporary = ".invoice-backup-" + secrets.token_hex(16)
+    handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(handle)
+        _verified(fd, digest, temporary=temporary)
+        os.link(temporary, digest, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    finally:
+        os.unlink(temporary, dir_fd=fd)
+        os.fsync(fd)
+
+
+class _Inventory(ArchiveWriter):
+    """Read verified backup objects, including older copies of damaged sources."""
+
+    def __init__(self, config: BackupConfig):
+        super().__init__(config.backup_dir / "archive")
+        self.source = config.archive_dir
+        self.verified: set[str] = set()
+        self.complete = True
+
+    def read(self, reference: str) -> bytes:
+        digest = reference.rsplit("/", 1)[-1] if isinstance(reference, str) else ""
+        if not re.fullmatch("[0-9a-f]{64}", digest) or reference != self.reference_for(digest):
+            raise ArchiveError("invalid_archive_reference")
+        data = None
+        if digest not in self.verified:
+            try:
+                with _directory(self.source, "objects", digest[:2]) as src:
+                    data = _verified(src, digest)
+            except (OSError, ValueError, ArchiveError):
+                self.complete = False
+        with _directory(self.root.parent, "archive", "objects", digest[:2], create=True) as dst:
+            try:
+                result = _verified(dst, digest)
+            except FileNotFoundError:
+                if data is None:
+                    raise
+                _publish_object(dst, digest, data)
+                result = data
+            self.verified.add(digest)
+            return result
+
+    def include(self, reference: str, *, identity: str | None = None) -> None:
+        try:
+            data = self.read(reference)
+            if identity is not None:
+                evidence.read_manifest(self, identity, data)
+        except (OSError, ValueError, ArchiveError):
+            self.complete = False
+
+    def scan(self) -> None:
+        try:
+            with _directory(self.source, "objects") as objects:
+                shards = os.listdir(objects)
+        except OSError:
+            self.complete = False
+            return
+        for shard in shards:
+            if not re.fullmatch("[0-9a-f]{2}", shard):
+                self.complete = False
+                continue
+            try:
+                with _directory(self.source, "objects", shard) as folder:
+                    names = os.listdir(folder)
+            except OSError:
+                self.complete = False
+                continue
+            for name in names:
+                if not name.startswith("."):
+                    self.include(f"objects/{shard}/{name}")
+
+    def check_references(self, db: sqlite3.Connection) -> None:
+        covered = {self.reference_for(digest) for digest in self.verified}
+        for table in ("Processing", "Invoices", "Statements", "Payments", "Exceptions"):
+            for (ref,) in db.execute(
+                f"SELECT DISTINCT archive_reference FROM {table} WHERE archive_reference IS NOT NULL"
+            ):
+                if ref not in covered:
+                    self.include(ref)
+        for ref, identity in db.execute(
+            "SELECT archive_reference, source_identity FROM Processing "
+            "WHERE kind='payment_evidence' AND archive_reference IS NOT NULL"
+        ):
+            if not isinstance(identity, str):
+                self.complete = False
+            else:
+                self.include(ref, identity=identity)
+
+
+def _capture(config: BackupConfig, stage: Path) -> Capture:
+    stage.mkdir(mode=0o700)
+    ledger = stage / "ledger.db"
+    counts = _copy_ledger(config.ledger_db, ledger)
+    with ledger.open("rb") as stream:
+        os.fsync(stream.fileno())
+        digest = file_digest(stream, "sha256").hexdigest()
+    inventory = _Inventory(config)
+    inventory.scan()
+    with closing(sqlite3.connect(ledger.as_uri() + "?immutable=1", uri=True)) as db:
+        inventory.check_references(db)
+    return Capture(digest, counts, tuple(sorted(inventory.verified)), inventory.complete)

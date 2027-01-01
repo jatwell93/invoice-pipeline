@@ -1,8 +1,4 @@
-"""Guarded backup attempts: config checks, single-run locks and status records.
-
-Slice 1 covers only the guarded operation context.  Every value here is
-synthetic; the "secrets" file is never meant to be opened.
-"""
+"""Synthetic backup guards, ledger capture and archive coverage."""
 
 import builtins
 import fcntl
@@ -11,15 +7,19 @@ import json
 import multiprocessing
 import os
 import secrets
+import sqlite3
 import stat
 from contextlib import closing
 from datetime import date
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
-from payrun_helpers import add_invoice
+from payrun_helpers import add_invoice, add_statement
 
-from pipeline import backup, ingest
+from pipeline import backup, evidence, ingest
+from pipeline.archive import ArchiveWriter
+from pipeline.documents import ExtractionResult
 from pipeline.ledger import Ledger
 
 CANARY = "CANARY-INV"
@@ -586,3 +586,226 @@ def test_blocking_io_error_is_not_already_running(world, separate_disks):
         world.config_path, "run"
     ):
         raise BlockingIOError("synthetic busy signal")
+
+
+@pytest.fixture
+def populated(world, separate_disks):
+    with closing(Ledger(world.ledger_db, world.archive_dir)) as ledger:
+        add_invoice(ledger, "A", 300, date(2026, 12, 1))
+        add_statement(ledger, [("A", 300, "debit")])
+        ledger.record_unarchived_source("unavailable", category="source_unavailable")
+        world.image = ledger.archive.write(b"screenshot")
+        data = evidence.manifest_bytes("mail", evidence.Evidence("acme", 300, None, "A"), [b"screenshot"])
+        paid = ledger.process(ExtractionResult(True, "payment_evidence"), data, source_identity="mail")
+        assert paid.state == "non_ledger"
+        world.manifest = paid.archive_reference
+        world.extra = ledger.archive.write(b"unlinked")
+    return world
+
+
+def capture(world, name="stage"):
+    with backup.attempt(world.config_path, "run") as config:
+        return backup._capture(config, world.target / name)
+
+
+def test_capture_cannot_replace_concurrently_created_object(populated, monkeypatch):
+    w = populated
+    link = os.link
+    destination = w.target / "archive" / w.extra.reference
+
+    def publish(src, dst, **kwargs):
+        if dst == w.extra.content_hash:
+            destination.write_bytes(b"concurrent")
+        return link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", publish)
+    result = capture(w)
+    assert not result.complete and w.extra.content_hash not in result.objects
+    assert destination.read_bytes() == b"concurrent"
+    assert not list(destination.parent.glob(".invoice-backup-*"))
+
+
+def test_capture_inventory_and_private_incremental_copy(populated):
+    w = populated
+    source = ArchiveWriter(w.archive_dir)
+    pool = ArchiveWriter(w.target / "archive")
+    files = {p.name: p for p in source.objects.glob("*/*")}
+    assert len(files) == 5
+    temporary = source.path_for(w.image.reference).with_name(f".{w.image.content_hash}.pending")
+    temporary.write_bytes(b"unfinished")
+    first = capture(w)
+    assert first.complete
+    assert first.objects == tuple(sorted(files))
+    assert first.ledger_sha256 == sha256((w.target / "stage/ledger.db").read_bytes()).hexdigest()
+    assert {name: first.row_counts[name] for name in (
+        "Processing", "Invoices", "Statements", "Payments", "Exceptions", "PayRuns"
+    )} == {"Processing": 4, "Invoices": 1, "Statements": 1, "Payments": 1, "Exceptions": 1, "PayRuns": 0}
+    with closing(sqlite3.connect(w.ledger_db)) as db:
+        assert set(first.row_counts) == {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )}
+    for digest, path in files.items():
+        assert pool.read(ArchiveWriter.reference_for(digest)) == path.read_bytes()
+    assert not pool.path_for(w.image.reference).with_name(temporary.name).exists()
+    before = {p: p.stat() for p in pool.objects.glob("*/*")}
+    added = source.write(b"later")
+    second = capture(w, "later")
+    assert second.complete and set(second.objects) == {*files, added.content_hash}
+    assert pool.read(added.reference) == b"later"
+    for path, old in before.items():
+        assert (path.stat().st_ino, path.stat().st_ctime_ns) == (old.st_ino, old.st_ctime_ns)
+    for path in w.target.rglob("*"):
+        if path != w.marker:
+            assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+
+
+def test_capture_missing_live_ledger_after_guard_is_not_created(world, separate_disks):
+    live(world)
+    with pytest.raises(backup.BackupError), backup.attempt(world.config_path, "run") as config:
+        world.ledger_db.rename(world.live / "moved")
+        backup._capture(config, world.target / "stage")
+    assert not world.ledger_db.exists()
+    assert not (world.target / "archive").exists()
+
+
+@pytest.mark.parametrize("fault", ["invalid_file", "check_constraint"])
+def test_capture_invalid_database_fails_before_copying_objects(world, separate_disks, fault):
+    live(world)
+    if fault == "invalid_file":
+        world.ledger_db.write_bytes(b"not sqlite")
+    else:
+        with closing(sqlite3.connect(world.ledger_db)) as db, db:
+            db.execute("PRAGMA ignore_check_constraints=ON")
+            db.execute("UPDATE Invoices SET document_type='invalid'")
+    with pytest.raises(backup.BackupError):
+        capture(world)
+    assert not (world.target / "archive").exists()
+
+
+def test_capture_committed_wal_only_without_live_schema_changes(world, separate_disks, monkeypatch):
+    world.ledger_db = world.live / "ledger #1?mode=ro%.db"
+    update(world.ingest_path, ledger_db=world.ledger_db)
+    live(world)
+    monkeypatch.setattr(Ledger, "__init__", lambda *_a, **_kw: pytest.fail("live Ledger opened"))
+    with closing(sqlite3.connect(world.ledger_db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("DROP INDEX idx_invoice_source")
+        writer.execute("UPDATE Invoices SET invoice_number='committed'")
+        writer.commit()
+        writer.execute("UPDATE Invoices SET invoice_number='pending'")
+        assert capture(world).complete
+        assert writer.execute("SELECT invoice_number FROM Invoices").fetchone() == ("pending",)
+        assert not writer.execute("SELECT 1 FROM sqlite_schema WHERE name='idx_invoice_source'").fetchone()
+    with closing(sqlite3.connect(world.target / "stage/ledger.db")) as copied:
+        assert copied.execute("SELECT invoice_number FROM Invoices").fetchone() == ("committed",)
+
+
+def leave_hot_journal(path):
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=DELETE")
+    db.execute("PRAGMA cache_size=2")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("UPDATE Invoices SET invoice_number='uncommitted'")
+    db.execute("CREATE TABLE dirty(data BLOB)")
+    db.execute("INSERT INTO dirty VALUES (zeroblob(1000000))")
+    os._exit(0)  # Leave spilled pages behind without SQLite's normal rollback.
+
+
+def test_capture_recovers_hot_rollback_journal(world, separate_disks):
+    live(world)
+    process = multiprocessing.get_context("spawn").Process(target=leave_hot_journal, args=(world.ledger_db,))
+    process.start()
+    process.join(30)
+    assert process.exitcode == 0
+    journal = world.live / "ledger.db-journal"
+    assert journal.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")
+    assert capture(world).complete
+    assert not journal.exists()
+    with closing(sqlite3.connect(world.target / "stage/ledger.db")) as db:
+        assert db.execute("SELECT invoice_number FROM Invoices").fetchone() == (CANARY,)
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='dirty'").fetchone()
+
+
+@pytest.mark.parametrize("table", ["Processing", "Invoices", "Statements", "Payments", "Exceptions"])
+def test_capture_requires_references_in_each_table(populated, table):
+    w = populated
+    missing = ArchiveWriter.reference_for("a" * 64)
+    with closing(sqlite3.connect(w.ledger_db)) as db, db:
+        db.execute(f"UPDATE {table} SET archive_reference=?", (missing,))
+    result = capture(w)
+    assert not result.complete and "a" * 64 not in result.objects
+    assert w.extra.content_hash in result.objects
+
+
+@pytest.mark.parametrize("fault", ["identity", "malformed", "wrong_shard", "traversal"])
+def test_capture_rejects_invalid_evidence_and_references(populated, fault):
+    w = populated
+    with closing(sqlite3.connect(w.ledger_db)) as db, db:
+        if fault == "identity":
+            db.execute("UPDATE Processing SET source_identity='other' WHERE kind='payment_evidence'")
+        elif fault == "malformed":
+            bad = ArchiveWriter(w.archive_dir).write(b"{}")
+            db.execute("UPDATE Processing SET archive_reference=?, content_hash=? WHERE kind='payment_evidence'",
+                       (bad.reference, bad.content_hash))
+        else:
+            prefix = "objects/zz/" if fault == "wrong_shard" else "../"
+            db.execute("UPDATE Invoices SET archive_reference=?", (prefix + w.extra.content_hash,))
+    result = capture(w)
+    assert not result.complete and w.extra.content_hash in result.objects
+
+
+@pytest.mark.parametrize("entry", ["image", "extra", "manifest"])
+@pytest.mark.parametrize("previous", [False, True])
+def test_capture_salvages_verified_older_copy_but_reports_source_damage(populated, entry, previous):
+    w = populated
+    ref = w.manifest if entry == "manifest" else getattr(w, entry).reference
+    path = w.archive_dir / ref
+    original = path.read_bytes()
+    if previous:
+        assert capture(w, "older").complete
+    if entry == "extra":
+        path.write_bytes(b"x" * len(original))
+    else:
+        path.unlink()
+    neighbor = ArchiveWriter(w.archive_dir).write(b"still accessible")
+    result = capture(w)
+    assert not result.complete and neighbor.content_hash in result.objects
+    assert (path.name in result.objects) is previous
+    assert (w.target / "stage/ledger.db").is_file()
+    backed = w.target / "archive" / ref
+    if previous:
+        assert backed.read_bytes() == original
+    else:
+        assert not backed.exists()
+
+
+@pytest.mark.parametrize("bad", [b"XXXXXXXXXX", b"short"])
+def test_capture_never_replaces_corrupt_backup_objects(populated, bad):
+    w = populated
+    assert capture(w, "older").complete
+    path = w.target / "archive" / w.image.reference
+    path.write_bytes(bad)
+    later = ArchiveWriter(w.archive_dir).write(b"later")
+    result = capture(w)
+    assert not result.complete and w.image.content_hash not in result.objects
+    assert later.content_hash in result.objects and path.read_bytes() == bad
+
+
+@pytest.mark.parametrize("side", ["source", "backup"])
+@pytest.mark.parametrize("kind", ["object", "shard", "objects"])
+def test_capture_refuses_archive_symlinks(populated, side, kind):
+    w = populated
+    root = w.archive_dir
+    if side == "backup":
+        assert capture(w, "older").complete
+        root = w.target / "archive"
+    path = root / w.image.reference
+    linked = {"object": path, "shard": path.parent, "objects": root / "objects"}[kind]
+    outside = w.tmp_path / "outside"
+    linked.rename(outside)
+    linked.symlink_to(outside)
+    result = capture(w)
+    assert not result.complete and w.image.content_hash not in result.objects
+    assert linked.is_symlink() and path.read_bytes() == b"screenshot"
+    if kind != "objects":
+        assert w.extra.content_hash in result.objects
