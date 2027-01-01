@@ -823,6 +823,51 @@ def nightly(populated, monkeypatch):
     return w
 
 
+@pytest.mark.parametrize("missing", [".", "objects"])
+def test_empty_archive_backup(world, separate_disks, missing):
+    with closing(Ledger(world.ledger_db, world.archive_dir)):
+        pass
+    if missing == "objects":
+        world.archive_dir.mkdir(exist_ok=True)
+    assert not (world.archive_dir / missing).exists()
+    name = backup.run(world.config_path)
+    manifest = json.loads((world.target / "snapshots" / name / "manifest.json").read_bytes())
+    assert manifest["complete"] is True
+    assert manifest["objects"] == []
+
+
+@pytest.mark.parametrize("missing", [".", "objects"])
+def test_missing_archive_with_references(nightly, missing):
+    (nightly.archive_dir / missing).rename(nightly.tmp_path / "moved")
+    with pytest.raises(backup.BackupError, match="backup_failed"):
+        backup.run(nightly.config_path)
+    manifest = nightly.snapshots / nightly.name / "manifest.json"
+    assert json.loads(manifest.read_bytes())["complete"] is False
+
+
+@pytest.mark.parametrize("link", [".", "objects"])
+def test_empty_archive_symlink(world, link):
+    if link == "objects":
+        world.archive_dir.mkdir()
+    (world.archive_dir / link).symlink_to(world.tmp_path / "absent")
+    inventory = backup._Inventory(world.target, world.archive_dir)
+    inventory.scan()
+    assert inventory.complete is False
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError, FileNotFoundError])
+def test_archive_listing_error(world, monkeypatch, error):
+    (world.archive_dir / "objects").mkdir(parents=True)
+
+    def fail_listing(fd):
+        raise error
+
+    monkeypatch.setattr(os, "listdir", fail_listing)
+    inventory = backup._Inventory(world.target, world.archive_dir)
+    inventory.scan()
+    assert inventory.complete is False
+
+
 def test_nightly_layout_and_collision(nightly):
     w = nightly
     assert backup.run(w.config_path) == w.name

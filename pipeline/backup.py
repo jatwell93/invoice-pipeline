@@ -395,7 +395,11 @@ class _Inventory(ArchiveWriter):
         if self.source is None:
             raise ValueError("missing source")
         try:
-            with _directory(self.source, "objects") as objects:
+            with ExitStack() as stack:
+                try:
+                    objects = stack.enter_context(_directory(self.source, "objects"))
+                except FileNotFoundError:
+                    return
                 shards = os.listdir(objects)
         except OSError:
             self.complete = False
