@@ -24,7 +24,11 @@ def _verdict(code: str, ok: bool, detail: str, **evidence: Any) -> Verdict:
     return Verdict(code, ok, detail, evidence)
 
 
-def validation_rail(kind: str, fields: dict[str, Any]) -> ValidationResult:
+def simple_gst(ex: Decimal, gst: Decimal, total: Decimal) -> bool:
+    return ex == total if gst == 0 else abs(gst - ex * Decimal("0.10")) <= GST_TOLERANCE
+
+
+def validation_rail(kind: str, fields: dict[str, Any], *, gst_items: bool = False) -> ValidationResult:
     verdicts: list[Verdict] = []
     supplier_abn = fields.get("supplier_abn")
     verdicts.append(_verdict("abn", valid_abn(supplier_abn), "supplier ABN checksum", value=supplier_abn))
@@ -39,9 +43,9 @@ def validation_rail(kind: str, fields: dict[str, Any]) -> ValidationResult:
     if not all(isinstance(value, Decimal) for value in (ex, gst, total)):
         verdicts.append(_verdict("money", False, "all money fields must be Decimal"))
     else:
-        gst_ok = ex == total if gst == 0 else abs(gst - ex * Decimal("0.10")) <= GST_TOLERANCE
+        gst_ok = simple_gst(ex, gst, total) or (kind == "invoice" and gst > 0 and gst_items)
         verdicts.append(_verdict(
-            "gst", gst_ok, "GST is approximately 10%, or zero with equal subtotal and total",
+            "gst", gst_ok, "GST is approximately 10%, zero with equal subtotal and total, or proven by items",
             ex=str(ex), gst=str(gst),
         ))
         verdicts.append(_verdict("total", money_equal(total, ex + gst, TOTAL_TOLERANCE), "ex-GST plus GST equals total", expected=str(ex + gst), actual=str(total)))

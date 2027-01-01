@@ -11,11 +11,12 @@ from typing import Any
 from .classify import classify
 from .documents import ExceptionResult, ExtractionResult, Verdict
 from .entities import find_abn, find_ocr_supplier_abn, match_entity_evidence
+from .item_gst import check_items
 from .llm import Fallback
 from .money import parse_money
 from .ocr import OCR_KEY_LINE_THRESHOLD, OCRBackend
 from .sources import SourceError, read_source
-from .validation import validation_rail
+from .validation import simple_gst, validation_rail
 from .vendors import (
     apply_field,
     extract_field_captures,
@@ -230,11 +231,23 @@ def process(
                 provenance["gst_blank"] = True
         supplier_abn = supplier_abn or vendor.pack["abn"]
     fields = _normalize_fields(raw, vendor.pack, entity.entity, supplier_abn)
-    validation = validation_rail(kind, fields)
+    ex, gst, total = fields["ex_gst"], fields["gst"], fields["inc_gst"]
+    gst_items = False
+    if (
+        kind == "invoice" and source.provenance.get("text_source", "native") == "native"
+        and vendor.pack.get("mixed_gst_items") is True
+        and all(isinstance(value, Decimal) for value in (ex, gst, total))
+        and gst > 0 and not simple_gst(ex, gst, total)
+    ):
+        reason, _ = check_items(source.text, ex, gst, total)
+        gst_items = reason == "ok"
+    validation = validation_rail(kind, fields, gst_items=gst_items)
     verdicts = [Verdict(v.code, v.ok, v.detail) for v in validation.verdicts] if is_ocr else list(validation.verdicts)
     if not validation.passed:
         failed = [verdict.code for verdict in validation.verdicts if not verdict.ok]
         return _failure(kind, provenance, _exception("validation_failed", "validation rail failed", codes=failed), verdicts=verdicts, fields=fields)
+    if gst_items:
+        provenance["gst_items"] = True
     if is_ocr:
         spans = [capture.span for name in _OCR_KEY_FIELDS if (capture := captures.get(name)) is not None]
         if observed is not None:

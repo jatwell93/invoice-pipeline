@@ -97,6 +97,8 @@ def validate_pack(pack: dict[str, Any]) -> dict[str, Any]:
             _validate_capture(spec["native_regex"], group, error)
         if isinstance(spec, dict) and "ocr_fallback" in spec:
             _validate_ocr_fallback(field_name, spec["ocr_fallback"])
+    if "mixed_gst_items" in pack and not isinstance(pack["mixed_gst_items"], bool):
+        raise ValueError("vendor_pack_invalid_mixed_gst_items")
     if "blank_gst" in pack:
         blank = pack["blank_gst"]
         error = ValueError("vendor_pack_invalid_blank_gst")
