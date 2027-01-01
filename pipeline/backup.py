@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import os
@@ -14,11 +15,13 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import file_digest, sha256
+from hmac import compare_digest
 from pathlib import Path
 from typing import Literal
 
 from . import evidence, ingest
 from .archive import ArchiveError, ArchiveWriter
+from .ledger import Ledger
 
 MARKER_NAME = ".invoice-backup-target"
 _BACKUP_KEYS = frozenset({"ingest_config", "backup_dir", "status_file"})
@@ -124,7 +127,7 @@ def load_config(path: str | Path) -> BackupConfig:
             )
         ):
             raise ingest.ConfigError(ingest.CONFIG_INVALID)
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, OverflowError):
         raise ingest.ConfigError(ingest.CONFIG_INVALID) from None
     return BackupConfig(
         ingest_config=ingest_path,
@@ -289,16 +292,20 @@ def _copy_ledger(source: Path, destination: Path) -> dict[str, int]:
         destination.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(destination)) as db:
             live.backup(db)
-            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                raise BackupError("backup_failed")
-            tables = db.execute(
-                "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
-            )
-            counts = {}
-            for (name,) in tables:
-                quoted = name.replace('"', '""')
-                counts[name] = db.execute(f'SELECT count(*) FROM "{quoted}"').fetchone()[0]
-            return counts
+            return _checked_counts(db)
+
+
+def _checked_counts(db: sqlite3.Connection) -> dict[str, int]:
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise BackupError("backup_failed")
+    tables = db.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+    )
+    counts = {}
+    for (name,) in tables:
+        quoted = name.replace('"', '""')
+        counts[name] = db.execute(f'SELECT count(*) FROM "{quoted}"').fetchone()[0]
+    return counts
 
 
 @contextmanager
@@ -343,9 +350,9 @@ def _publish_object(fd: int, digest: str, data: bytes) -> None:
 class _Inventory(ArchiveWriter):
     """Read verified backup objects, including older copies of damaged sources."""
 
-    def __init__(self, config: BackupConfig):
-        super().__init__(config.backup_dir / "archive")
-        self.source = config.archive_dir
+    def __init__(self, root: Path, source: Path | None = None):
+        super().__init__(root / "archive")
+        self.source = source
         self.verified: set[str] = set()
         self.complete = True
 
@@ -353,6 +360,11 @@ class _Inventory(ArchiveWriter):
         digest = reference.rsplit("/", 1)[-1] if isinstance(reference, str) else ""
         if not re.fullmatch("[0-9a-f]{64}", digest) or reference != self.reference_for(digest):
             raise ArchiveError("invalid_archive_reference")
+        if self.source is None:
+            if digest not in self.verified:
+                raise ArchiveError("archive_integrity_failed")
+            with _directory(self.root.parent, "archive", "objects", digest[:2]) as folder:
+                return _verified(folder, digest)
         data = None
         if digest not in self.verified:
             try:
@@ -380,6 +392,8 @@ class _Inventory(ArchiveWriter):
             self.complete = False
 
     def scan(self) -> None:
+        if self.source is None:
+            raise ValueError("missing source")
         try:
             with _directory(self.source, "objects") as objects:
                 shards = os.listdir(objects)
@@ -425,7 +439,7 @@ def _capture(config: BackupConfig, stage: Path) -> Capture:
     with ledger.open("rb") as stream:
         os.fsync(stream.fileno())
         digest = file_digest(stream, "sha256").hexdigest()
-    inventory = _Inventory(config)
+    inventory = _Inventory(config.backup_dir, config.archive_dir)
     inventory.scan()
     with closing(sqlite3.connect(ledger.as_uri() + "?immutable=1", uri=True)) as db:
         inventory.check_references(db)
@@ -452,8 +466,8 @@ def _valid_name(name: str) -> bool:
     return True
 
 
-def _write_snapshot_file(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _write_snapshot_file(path: Path, data: bytes, *, dir_fd: int | None = None) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
         stream.flush()
@@ -499,6 +513,13 @@ def _is_digest(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
 def _read_manifest(parent: Path, name: str) -> dict:
     if not _valid_name(name):
         raise ValueError
@@ -507,7 +528,7 @@ def _read_manifest(parent: Path, name: str) -> dict:
             _regular_at(folder, f) for f in _SNAPSHOT_FILES
         ):
             raise ValueError
-        data = json.loads(_read_regular("manifest.json", dir_fd=folder))
+        data = json.loads(_read_regular("manifest.json", dir_fd=folder), object_pairs_hook=_unique_keys)
     if not isinstance(data, dict) or set(data) != {
         "version", "time", "complete", "ledger_sha256", "ingest_sha256", "row_counts", "objects"
     }:
@@ -575,3 +596,108 @@ def run(path: str | Path) -> str:
                 raise BackupError("backup_failed")
             _retain(parent, fd)
             return name
+
+
+def _select_snapshot(parent: Path, requested: str | None) -> dict:
+    with _directory(parent) as fd:
+        if requested is not None:
+            return _read_manifest(parent, requested)
+        for name in sorted(os.listdir(fd), reverse=True):
+            try:
+                manifest = _read_manifest(parent, name)
+            except (OSError, ValueError, RecursionError):
+                continue
+            if manifest["complete"]:
+                return manifest
+    raise BackupError("backup_failed")
+
+
+@contextmanager
+def _destination(config: BackupConfig, out: Path) -> Iterator[int]:
+    if out != out.resolve() or any(_overlaps(out, protected) for protected in (
+        config.backup_dir, config.ledger_db.parent, config.archive_dir, config.status_file,
+        config.ingest_config,
+    )):
+        raise BackupError("backup_failed")
+    with _directory(out.parent, out.name, create=True) as fd:
+        if os.listdir(fd):
+            raise BackupError("backup_failed")
+        yield fd
+
+
+def _restore_file(source: int, target: int, name: str, expected: str) -> None:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=source)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise BackupError("backup_failed")
+        dest = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=target)
+        with os.fdopen(dest, "w+b") as copy:
+            while block := stream.read(1024 * 1024):
+                copy.write(block)
+            copy.seek(0)
+            if not compare_digest(file_digest(copy, "sha256").hexdigest(), expected):
+                raise BackupError("backup_failed")
+
+
+def restore(path: str | Path, to: str | Path, snapshot: str | None = None) -> str:
+    with attempt(path, "restore") as config:
+        parent = config.backup_dir / "snapshots"
+        manifest = _select_snapshot(parent, snapshot)
+        name = manifest["time"]
+        out = Path(to).absolute()
+        with _destination(config, out) as target, _directory(parent, name) as source:
+            _restore_file(source, target, "ledger.db", manifest["ledger_sha256"])
+            _restore_file(source, target, "ingest.json", manifest["ingest_sha256"])
+            inventory = _Inventory(out)
+            with _directory(out, "archive", "objects", create=True):
+                for digest in manifest["objects"]:
+                    try:
+                        with _directory(config.backup_dir, "archive", "objects", digest[:2]) as src:
+                            data = _verified(src, digest)
+                        with _directory(out, "archive", "objects", digest[:2], create=True) as dst:
+                            _write_snapshot_file(Path(digest), data, dir_fd=dst)
+                            _verified(dst, digest)
+                            inventory.verified.add(digest)
+                    except (OSError, ValueError, ArchiveError):
+                        inventory.complete = False
+            ledger = out / "ledger.db"
+            with closing(sqlite3.connect(ledger.as_uri() + "?immutable=1", uri=True)) as db:
+                if _checked_counts(db) != manifest["row_counts"]:
+                    raise BackupError("backup_failed")
+                inventory.check_references(db)
+            if not manifest["complete"] or not inventory.complete:
+                raise BackupError("backup_failed")
+            with closing(Ledger(ledger, out / "archive")) as restored:
+                restored.connection.execute("SELECT count(*) FROM Processing").fetchone()
+            return name
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ingest.ConfigError(ingest.CONFIG_INVALID)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _Parser(prog="invoice-backup", allow_abbrev=False)
+    parser.add_argument("--config", required=True, metavar="FILE")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    commands.add_parser("run")
+    recovery = commands.add_parser("restore", allow_abbrev=False)
+    recovery.add_argument("--to", required=True, metavar="DIR")
+    recovery.add_argument("--snapshot", metavar="NAME")
+    try:
+        args = parser.parse_args(argv)
+        if args.operation == "run":
+            name = run(args.config)
+        else:
+            name = restore(args.config, args.to, args.snapshot)
+    except (ingest.ConfigError, BackupError) as exc:
+        print(json.dumps({"status": "failed", "error_category": exc.category}))
+        return 3 if isinstance(exc, ingest.ConfigError) else 2
+    print(json.dumps({"status": "success", "snapshot": name}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

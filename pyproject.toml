@@ -13,6 +13,7 @@ dev = ["pytest>=8", "ruff>=0.8"]
 [project.scripts]
 invoice-extract = "pipeline.extract:main"
 invoice-ingest = "pipeline.ingest:main"
+invoice-backup = "pipeline.backup:main"
 
 [tool.setuptools.packages.find]
 include = ["pipeline*"]

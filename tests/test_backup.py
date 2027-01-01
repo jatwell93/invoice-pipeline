@@ -9,9 +9,12 @@ import os
 import secrets
 import sqlite3
 import stat
+import tomllib
 from contextlib import closing
+from dataclasses import replace
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -969,3 +972,199 @@ def test_nightly_recover_only_owned_temps(nightly):
     (unknown / "notes").touch()
     backup.run(w.config_path)
     assert not temp.exists() and unrelated.exists() and (unknown / "notes").exists()
+
+
+def rows(path):
+    with closing(sqlite3.connect(path)) as db:
+        return {table: db.execute(f'SELECT * FROM "{table}"').fetchall()
+                for table, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+
+
+def test_restore_fake_mail_round_trip(world, separate_disks, monkeypatch):
+    from test_ingest import (
+        FakeMailbox,
+        _poll,
+        make_config,
+        paid_config,
+        paid_mail,
+        seed_paid,
+    )
+
+    from tests import synthetic
+
+    w = world
+    monkeypatch.setattr(ingest, "load_packs", lambda: [synthetic.pack()])
+    config = replace(paid_config(make_config(w.tmp_path)), ledger_db=w.ledger_db)
+    seed_paid(config, "A")
+    assert _poll(config, FakeMailbox({1: paid_mail(images=(b"image",))})).non_ledger == 1
+    expected = rows(w.ledger_db)
+    original = ArchiveWriter(w.archive_dir)
+    objects = {p.name: original.read(original.reference_for(p.name))
+               for p in original.objects.glob("*/*")}
+    assert b"image" in objects.values()
+    secret = json.loads(w.secrets_path.read_bytes())["app_password"].encode()
+    name = backup.run(w.config_path)
+    w.secrets_path.unlink()
+    w.live.rename(w.tmp_path / "offline")
+    w.archive_dir.rename(w.tmp_path / "offline-archive")
+    monkeypatch.setattr(backup, "_same_device", lambda *_: pytest.fail("device check"))
+    out = w.tmp_path / "recovered"
+    opened = []
+
+    def open_copy(path, archive):
+        assert path == out / "ledger.db" and archive == out / "archive"
+        opened.append(path)
+        return Ledger(path, archive)
+
+    monkeypatch.setattr(backup, "Ledger", open_copy)
+    assert backup.restore(w.config_path, out) == name
+    assert opened == [out / "ledger.db"]
+    assert rows(out / "ledger.db") == expected
+    assert (out / "ingest.json").read_bytes() == w.ingest_raw
+    recovered = ArchiveWriter(out / "archive")
+    assert {p.name: recovered.read(recovered.reference_for(p.name))
+            for p in recovered.objects.glob("*/*")} == objects
+    for root in (out, w.target):
+        for p in root.rglob("*"):
+            if p.is_file():
+                assert secret not in p.read_bytes()
+            if root == out:
+                assert stat.S_IMODE(p.stat().st_mode) == (0o700 if p.is_dir() else 0o600)
+
+
+def test_restore_selection_and_salvage(nightly):
+    w = nightly
+    first = backup.run(w.config_path)
+    later = ArchiveWriter(w.archive_dir).write(b"later")
+    w.name = "20270101T000001Z"
+    second = backup.run(w.config_path)
+    w.name = "20270101T000002Z"
+    (w.archive_dir / w.image.reference).unlink()
+    (w.target / "archive" / w.image.reference).unlink()
+    with pytest.raises(backup.BackupError):
+        backup.run(w.config_path)
+    (w.target / "archive" / w.image.reference).write_bytes(b"screenshot")
+    for name in (first, second):
+        out = w.tmp_path / name
+        out.mkdir()
+        assert backup.restore(w.config_path, out, first if name == first else None) == name
+        assert (out / "archive" / later.reference).exists() == (name == second)
+    success = status_record(w)["restore"]["last_success"]
+    salvage = w.tmp_path / "salvage"
+    with pytest.raises(backup.BackupError):
+        backup.restore(w.config_path, salvage, w.name)
+    assert rows(salvage / "ledger.db") == rows(w.ledger_db)
+    assert (salvage / "archive" / later.reference).read_bytes() == b"later"
+    assert not (salvage / "archive" / w.image.reference).exists()
+    assert status_record(w)["restore"]["last_success"] == success
+
+
+def test_restore_refusals(nightly):
+    w = nightly
+    out = w.tmp_path / "out"
+    with pytest.raises(backup.BackupError):
+        backup.restore(w.config_path, out)
+    backup.run(w.config_path)
+    for name in ("../" + w.name, "20270230T000000Z", "", "latest", "/" + w.name):
+        with pytest.raises(backup.BackupError):
+            backup.restore(w.config_path, out, name)
+    assert not out.exists()
+    link = w.tmp_path / "link"
+    empty = w.tmp_path / "empty"
+    empty.mkdir()
+    link.symlink_to(empty)
+    for destination in (link, link / "new"):
+        with pytest.raises(backup.BackupError):
+            backup.restore(w.config_path, destination)
+        assert not list(empty.iterdir())
+    for root in (w.target, w.live, w.archive_dir, w.tmp_path):
+        for path in (root, root / "new"):
+            if path == w.tmp_path / "new":
+                continue
+            with pytest.raises(backup.BackupError):
+                backup.restore(w.config_path, path)
+        assert not (root / "new").exists()
+    (empty / "keep").write_bytes(b"keep")
+    with pytest.raises(backup.BackupError):
+        backup.restore(w.config_path, empty)
+    assert list(empty.iterdir()) == [empty / "keep"]
+    assert (empty / "keep").read_bytes() == b"keep"
+    w.marker.unlink()
+    with pytest.raises(backup.BackupError, match="backup_target_missing"):
+        backup.restore(w.config_path, out)
+    assert not out.exists()
+
+
+def test_restore_skips_invalid_newest_manifest(nightly):
+    w = nightly
+    first = backup.run(w.config_path)
+    w.name = "20270101T000001Z"
+    path = w.snapshots / backup.run(w.config_path) / "manifest.json"
+    path.write_bytes(b'{"version":1,' + path.read_bytes()[1:])
+    with pytest.raises(backup.BackupError):
+        backup.restore(w.config_path, w.tmp_path / "bad", w.name)
+    assert backup.restore(w.config_path, w.tmp_path / "good") == first
+
+
+@pytest.mark.parametrize("damage", [
+    "ledger.db", "ingest.json", "object", "counts", "integrity", "image", "reference",
+    "digest", "version", "duplicate", "symlink", "shard", "snapshot", "incomplete",
+])
+def test_restore_verifies_before_ledger(nightly, monkeypatch, damage):
+    w = nightly
+    folder = w.snapshots / backup.run(w.config_path)
+    path = folder / "manifest.json"
+    data = json.loads(path.read_bytes())
+    image = w.target / "archive" / w.image.reference
+    if damage in ("ledger.db", "ingest.json"):
+        (folder / damage).write_bytes(b"bad")
+    elif damage == "object":
+        image.write_bytes(b"bad")
+    elif damage == "counts":
+        data["row_counts"]["Processing"] += 1
+    elif damage == "integrity":
+        (folder / "ledger.db").write_bytes(b"bad")
+        data["ledger_sha256"] = sha256(b"bad").hexdigest()
+    elif damage in ("image", "reference"):
+        data["objects"].remove(w.image.content_hash if damage == "image" else w.manifest.split("/")[-1])
+    elif damage == "digest":
+        data["objects"] = ["../invalid"]
+    elif damage == "version":
+        data["version"] = True
+    elif damage == "duplicate":
+        data["objects"].append(data["objects"][-1])
+    elif damage == "incomplete":
+        data["complete"] = False
+    write_json(path, data)
+    if damage in ("symlink", "shard", "snapshot"):
+        linked = {"symlink": folder / "ledger.db", "shard": image.parent, "snapshot": folder}[damage]
+        linked.symlink_to(linked.rename(w.tmp_path / "external"))
+    monkeypatch.setattr(backup, "Ledger", lambda *_: pytest.fail("premature open"))
+    with pytest.raises(backup.BackupError):
+        backup.restore(w.config_path, w.tmp_path / "out")
+
+
+def test_backup_cli(nightly, capsys, monkeypatch):
+    w = nightly
+    scripts = tomllib.loads(Path("pyproject.toml").read_text())["project"]["scripts"]
+    assert scripts["invoice-backup"] == "pipeline.backup:main"
+
+    def invoke(code, *args):
+        assert backup.main(["--config", str(w.config_path), *args]) == code
+        output = capsys.readouterr()
+        assert not output.err and len(output.out.splitlines()) == 1
+        assert str(w.tmp_path) not in output.out and CANARY not in output.out
+        return json.loads(output.out)
+
+    assert invoke(0, "run")["status"] == "success"
+    assert invoke(2, "run")["error_category"] == "backup_failed"
+    invoke(0, "restore", "--to", str(w.tmp_path / "out"), "--snapshot", w.name)
+    invoke(3, "run", "--skip-device-check")
+    def deny_replace(*args, **kwargs):
+        raise OSError(CANARY)
+
+    monkeypatch.setattr(os, "replace", deny_replace)
+    result = invoke(2, "restore", "--to", str(w.tmp_path / "second"))
+    assert result["error_category"] == "backup_status_failed"
+    w.config_path.write_bytes(b"invalid")
+    invoke(3, "run")
